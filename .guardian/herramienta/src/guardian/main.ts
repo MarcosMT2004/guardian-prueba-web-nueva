@@ -29,10 +29,15 @@ import { avisosDeInvisibles } from "./invisibles.js";
 import { avisosDeBorrados } from "./borrados.js";
 import { avisosDeIdiomas, gemelosDelPanel } from "./idiomas.js";
 import { capturasAntesDespues, elegirPagina } from "./capturas.js";
+import { compararCapturas } from "./comparar.js";
+import { avisosDeRendimiento, medirPagina } from "./rendimiento.js";
 import { avisosDeTerceros, htmlDeLaWeb } from "./terceros.js";
 import { leerDatos } from "../cliente-torpe/datos.js";
 import { avisosDelDetector, escribirMensaje } from "./mensaje.js";
 import { dibujarPanel } from "./foto-panel.js";
+import { type Arreglo, buscarCorte, fotoAArreglar, frasesDelArreglo, huellaGit, rehacerFoto, textoRecortado } from "./arreglos.js";
+import { leerFoto } from "./fotos.js";
+import { cambiarDatos } from "../cliente-torpe/mutaciones.js";
 
 function arg(nombre: string, defecto?: string): string | undefined {
   const i = process.argv.indexOf(`--${nombre}`);
@@ -45,6 +50,7 @@ async function main() {
   const antes = resolve(arg("antes")!);
   const despues = resolve(arg("despues")!);
   const informe = arg("informe");
+  const dirArreglo = arg("arreglo") ? resolve(arg("arreglo")!) : undefined; // carpeta donde dejar el arreglo con un clic (archivos y arreglo.json)
   const capturas = arg("capturas"); // carpeta donde dejar antes.png y despues.png (móvil) para el aviso
   const json = arg("json"); // resultado para la app (Historial): qué cambió, si se publica y por qué
   const guardarJson = (r: Resultado) => json && writeFileSync(json, JSON.stringify(r, null, 2));
@@ -93,8 +99,8 @@ async function main() {
   let htmlDespues: string[] = [];
   let gpsDespues = -1; // fotos de la web generada que llevan la ubicación (-1: no se ha podido mirar)
   const copiaDespues = resolve("resultados/tmp/guardian-capturas-web"); // HTML de la web con el cambio (para los terceros que entran)
-  const r = await banco.probar((carpeta) => {
-    // se pone el contenido nuevo: archivos de datos y fotos, tal como los dejó el panel
+  // se pone el contenido nuevo: archivos de datos y fotos, tal como los dejó el panel
+  const ponerCambio = (carpeta: string) => {
     for (const f of dif.archivos) {
       mkdirSync(dirname(join(carpeta, f.archivo)), { recursive: true });
       cpSync(join(despues, f.archivo), join(carpeta, f.archivo));
@@ -102,7 +108,8 @@ async function main() {
     for (const e of dif.entradasBorradas) rmSync(join(carpeta, e), { force: true });
     for (const m of dif.medios) if (existsSync(join(despues, m.input))) cpSync(join(despues, m.input), join(carpeta, m.input), { recursive: true });
     for (const f of dif.fotosBorradas) rmSync(join(carpeta, f), { force: true });
-  }, baseRota, (carpeta) => {
+  };
+  const r = await banco.probar(ponerCambio, baseRota, (carpeta) => {
     // páginas que cambian de dirección o desaparecen (enlaces ya compartidos que darían error)
     if (dif.entradasNuevas.length || dif.entradasBorradas.length || dif.cambios.length) pares = emparejar(paginasHtml(join(banco.base, cfg.salida)), paginasHtml(join(carpeta, cfg.salida)));
     textoDespues = [...paginasHtml(join(carpeta, cfg.salida)).values()].join(" ");
@@ -114,6 +121,28 @@ async function main() {
       cpSync(join(carpeta, cfg.salida), copiaDespues, { recursive: true, filter: (f) => !/node_modules|\.git(\/|$)/.test(f) });
     }
   });
+  // Arreglo con un clic (segunda tanda, mejora 2): si un texto rompe la web, el mismo texto recortado
+  const arreglo: Arreglo = { textos: [], fotos: [], huellas: {} };
+  if (dirArreglo && r.problemas.length) {
+    // el texto que más ha crecido (de 10 letras o más); se corta por palabras, o por letras si es una sola
+    const c = dif.cambios.filter((x) => typeof x.despues === "string" && x.despues.trim().length >= 10 && x.despues.length > (typeof x.antes === "string" ? x.antes.length : 0)).sort((a, b) => String(b.despues).length - String(a.despues).length)[0];
+    if (c) {
+      const por = c.despues.trim().split(/\s+/).length >= 2 ? "palabras" : "letras";
+      const total = por === "palabras" ? c.despues.trim().split(/\s+/).length : [...c.despues.trim()].length;
+      const prueba = (n: number) => (carpeta: string) => {
+        ponerCambio(carpeta);
+        cambiarDatos(carpeta, c.archivo, c.formato, c.ruta, () => textoRecortado(c.despues, n, por));
+      };
+      const corte = await buscarCorte(total, async (n) => (await banco.probar(prueba(n), baseRota)).problemas.length > 0);
+      if (corte) {
+        const propuesto = textoRecortado(c.despues, corte, por);
+        mkdirSync(dirname(join(dirArreglo, c.archivo)), { recursive: true });
+        cpSync(join(despues, c.archivo), join(dirArreglo, c.archivo));
+        cambiarDatos(dirArreglo, c.archivo, c.formato, c.ruta, () => propuesto);
+        arreglo.textos.push({ etiqueta: c.etiqueta, archivo: c.archivo, antes: c.despues, propuesto });
+      }
+    }
+  }
   await banco.cerrar();
   // Si la versión publicada ya no se generaba, no hay con qué comparar: cuenta todo lo de la nueva.
   const problemas = r.problemas;
@@ -154,14 +183,30 @@ async function main() {
   if (cfg.redirecciones) anadirRedirecciones(despues, cfg.redirecciones, pares);
   avisos.push(...avisosDeRedirecciones(pares, !!cfg.redirecciones, dif.entradasBorradas.length > 0));
 
+  // la página que se enseña en la vista previa: donde se ve el cambio
+  const paginaVista = capturas && existsSync(copiaDespues) ? elegirPagina(paginasHtml(join(banco.base, cfg.salida)), paginasHtml(copiaDespues), dif.cambios) : undefined;
+  // velocidad y Google (segunda tanda, mejora 4): solo lo que empeora en esa página; no frena
+  if (paginaVista && !problemas.some((p) => ["no-publica", "frenado", "no-carga"].includes(p.tipo))) {
+    try {
+      const [ma, md] = [await medirPagina(join(banco.base, cfg.salida), paginaVista), await medirPagina(copiaDespues, paginaVista)];
+      avisos.push(...avisosDeRendimiento(ma, md, `/${paginaVista.replace(/index\.html$/, "")}`));
+    } catch (e) {
+      console.log(`(no se pudo medir la página: ${(e as Error).message})`);
+    }
+  }
   const m = escribirMensaje({ nombreWeb: cfg.nombre, cambios: dif.cambios, entradasNuevas: dif.entradasNuevas, entradasBorradas: dif.entradasBorradas, renombradas: dif.renombradas, fotosNuevas: dif.fotosNuevas, fotosBorradas: dif.fotosBorradas, avisos: sinRarosRepetidos(avisos), problemas, log: r.log });
   // capturas del móvil antes y después de la página donde se ve el cambio (van adjuntas en el correo)
+  let vistaPrevia: number | undefined;
   if (capturas && existsSync(copiaDespues)) {
     try {
-      const pagina = elegirPagina(paginasHtml(join(banco.base, cfg.salida)), paginasHtml(copiaDespues), dif.cambios);
+      const pagina = paginaVista!;
       const deTexto = dif.cambios.find((c) => typeof c.despues === "string" || typeof c.antes === "string") ?? {};
-      await capturasAntesDespues(join(banco.base, cfg.salida), copiaDespues, pagina, capturas, deTexto);
+      const [pngAntes, pngDespues] = await capturasAntesDespues(join(banco.base, cfg.salida), copiaDespues, pagina, capturas, deTexto);
       m.texto += `\n📱 Van adjuntas dos capturas del móvil de la página «/${pagina.replace(/index\.html$/, "")}»: **antes.png** (como está ahora la web) y **despues.png** (con tu cambio).\n`;
+      // vista previa (segunda tanda, mejora 1): las dos juntas, con lo que cambia recuadrado en rojo
+      const { zonas } = await compararCapturas(pngAntes, pngDespues, join(capturas, "comparacion.png"));
+      vistaPrevia = zonas.length;
+      m.texto += `\n🔍 Y **comparacion.png**: las dos juntas, ${zonas.length ? "con lo que cambia recuadrado en rojo" : "aunque en esa pantalla no se ve ninguna diferencia"}.\n`;
     } catch (e) {
       console.log(`(no se pudieron hacer las capturas: ${(e as Error).message})`);
     }
@@ -173,6 +218,33 @@ async function main() {
       if (hecho) m.texto += `\n📝 Va adjunta **panel.png**: un dibujo de tu panel con el campo que hay que arreglar marcado en rojo (${hecho}).\n`;
     } catch (e) {
       console.log(`(no se pudo dibujar el panel: ${(e as Error).message})`);
+    }
+  }
+  // Arreglo con un clic: fotos con ubicación (si la web la publica), de lado o enormes, rehechas
+  if (dirArreglo) {
+    for (const f of dif.fotosNuevas) {
+      let que: string[];
+      try {
+        que = fotoAArreglar(leerFoto(join(despues, f)));
+      } catch {
+        continue;
+      }
+      const nombre = f.split("/").pop()!;
+      // la ubicación solo cuenta si queda su aviso (si la web la quita al generar, ya se ha retirado)
+      if (!m.avisos.some((a) => /ubicación GPS/.test(a.que) && a.donde.includes(nombre))) que = que.filter((q) => q !== "quitar la ubicación");
+      if (!que.length) continue;
+      try {
+        const nueva = await rehacerFoto(join(despues, f), join(dirArreglo, f));
+        const d = leerFoto(join(despues, f));
+        arreglo.fotos.push({ archivo: f, que, antes: { ancho: d.ancho, alto: d.alto, bytes: d.bytes }, despues: nueva });
+      } catch (e) {
+        console.log(`(no se pudo rehacer la foto ${f}: ${(e as Error).message})`);
+      }
+    }
+    for (const a of [...arreglo.textos, ...arreglo.fotos]) arreglo.huellas[a.archivo] = huellaGit(readFileSync(join(despues, a.archivo)));
+    if (arreglo.textos.length || arreglo.fotos.length) {
+      writeFileSync(join(dirArreglo, "arreglo.json"), JSON.stringify(arreglo, null, 2));
+      m.texto += `\n🛠️ Hay un arreglo preparado (para Marcos): ${frasesDelArreglo(arreglo).join("; ")}.\n`;
     }
   }
   if (informe) writeFileSync(informe, m.texto);
@@ -188,6 +260,8 @@ async function main() {
     fotosBorradas: dif.fotosBorradas,
     avisos: m.avisos.map((a) => ({ grave: a.grave, donde: a.donde, que: a.que, hacer: a.hacer })),
     segundos: Math.round((Date.now() - inicio) / 1000),
+    vistaPrevia,
+    arreglo: arreglo.textos.length || arreglo.fotos.length ? frasesDelArreglo(arreglo) : undefined,
     casos: m.bloquea
       ? dif.cambios
           .filter((c) => c.def && !c.def.list && c.def.type !== "object" && JSON.stringify(c.despues ?? null).length <= 2000)
