@@ -1,0 +1,307 @@
+// El detector: genera la web y mira si está rota. Solo busca fallos que se pueden medir sin opinar
+// sobre el diseño:
+//   1. no-publica      → la orden que genera la web falla (la publicación se para entera).
+//   2. despliegue      → un archivo publicado pasa del límite del alojamiento (Cloudflare: 25 MB).
+//   3. recurso-roto    → una página apunta a una foto, CSS o JS que no existe.
+//   4. se-sale         → algo se sale por el lateral de la pantalla (aparece barra horizontal).
+//   5. texto-tecnico   → se ve «None», «undefined», «null», «NaN» o «[object Object]».
+//   6. ejecuta-codigo  → un texto del panel ejecuta código en la página (salta un aviso del navegador).
+//   7. error-js        → la página lanza un error de JavaScript.
+//   (8. frenado        → la web comprueba sus datos al generarse y se niega a publicar: lo decide main.ts.)
+import { exec } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createServer, Server } from "node:http";
+import { existsSync, readFileSync, readdirSync, statSync, createReadStream } from "node:fs";
+import { extname, join, posix, relative } from "node:path";
+import { Browser } from "playwright";
+import { ConfigWeb } from "./config.js";
+import { FotoMedida, fotosRecortadas } from "./recorte.js";
+import { LOCALIZAR } from "./localizar.js";
+
+export interface Problema {
+  tipo: string;
+  firma: string; // lo que identifica el fallo: dos problemas con la misma firma son el mismo fallo
+  detalle: string;
+  /** Solo en «se-sale»: la regla del CSS que lo provoca y el arreglo de una línea (localizar.ts). Para Marcos. */
+  arreglo?: string;
+}
+
+export const PANTALLAS = { movil: { width: 390, height: 844 }, ordenador: { width: 1366, height: 900 } };
+
+// ---------- 1. Generar la web ----------
+export function construir(carpeta: string, orden: string): Promise<{ ok: boolean; salida: string; ms: number }> {
+  const t = Date.now();
+  // web de HTML ya hecho (lee lo del panel al abrirse): no hay nada que generar
+  if (!orden.trim()) return Promise.resolve({ ok: true, salida: "", ms: 0 });
+  return new Promise((resolve) => {
+    exec(orden, { cwd: carpeta, timeout: 300_000, maxBuffer: 50 * 1024 * 1024 }, (err, stdout, stderr) =>
+      // sin los colores de la consola (\x1b[31m…): si no, ensucian el informe y los avisos
+      resolve({ ok: !err, salida: (stdout + stderr).replace(/\x1b\[[0-9;]*m/g, ""), ms: Date.now() - t }),
+    );
+  });
+}
+
+/** Resume un error de Python en una firma: tipo de error y línea del código donde salta. */
+export function firmaDeError(salida: string): string {
+  const lineas = salida.trim().split("\n");
+  const ultima = lineas[lineas.length - 1] ?? "";
+  const tipo = (ultima.match(/^([\w.]+(Error|Exception|Warning)\w*)/) ?? [, ultima.replace(/«[^»]*»?/g, "«…»").slice(0, 80)])[1];
+  const sitios = [...salida.matchAll(/File "([^"]+)", line (\d+)/g)].filter((m) => !m[1].includes("/lib/python"));
+  // generadores en JavaScript (Astro, Eleventy): el error original y la plantilla donde salta
+  if (!sitios.length) {
+    const limpio = salida.replace(/\x1b\[[0-9;]*m/g, "");
+    // Eleventy da el error original; Astro pone el mensaje justo antes de «Stack trace:»
+    const original = limpio.match(/Original error stack trace: (.+)/)?.[1] ?? limpio.match(/\n\s*([^\n]+)\n\s*Stack trace:/)?.[1]?.trim();
+    const linea = original ?? limpio.split("\n").map((l) => l.replace(/^\[11ty\]\s*/, "").trim()).find((l) => /\b\w*(Error|Exception)\b[:\]]|\[ERROR\]|is not defined|Cannot read/.test(l));
+    const plantilla = limpio.match(/template \.\/([^\s]+)/)?.[1] ?? limpio.match(/\b(src\/(?:pages|layouts|components)\/[\w/.\[\]-]+\.(?:astro|njk|ts|js))/)?.[1];
+    if (linea) {
+      const normal = linea
+        .replace(/→ [\w-]+/g, "→ …") // nombre de la entrada concreta
+        .replace(/(?:[A-Za-z]:)?[\\/][^\s'"`]+/g, "…") // rutas de archivos
+        .replace(/«[^»]*»|"[^"]*"|'[^']*'|`[^`]*`/g, "«…»")
+        .replace(/\d+/g, "N")
+        .slice(0, 110);
+      return plantilla ? `${normal} (en ${plantilla})` : normal;
+    }
+  }
+  const sitio = sitios.length ? `${sitios[sitios.length - 1][1].split("/").slice(-2).join("/")}:${sitios[sitios.length - 1][2]}` : "?";
+  // los mensajes propios del generador llevan el valor entre «»: se quita para que el mismo fallo no salga repetido
+  return sitio === "?" ? tipo : `${tipo} en ${sitio}`;
+}
+
+// ---------- 2. Archivos demasiado grandes para publicarse ----------
+function patrones(carpeta: string, archivo?: string): RegExp[] {
+  if (!archivo || !existsSync(join(carpeta, archivo))) return [];
+  return readFileSync(join(carpeta, archivo), "utf-8")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"))
+    .map((p) => {
+      const re = p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*");
+      return p.includes("/") ? new RegExp(`^${re}(/|$)`) : new RegExp(`(^|/)${re}(/|$)`);
+    });
+}
+
+export function archivosDemasiadoGrandes(carpeta: string, cfg: ConfigWeb): Problema[] {
+  const ignorar = patrones(carpeta, cfg.noSePublica);
+  const limite = cfg.limiteArchivoMB * 1024 * 1024;
+  const problemas: Problema[] = [];
+  const recorrer = (dir: string) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const ruta = join(dir, e.name);
+      const rel = relative(join(carpeta, cfg.salida), ruta).split("\\").join("/");
+      if (ignorar.some((re) => re.test(rel)) || e.name === ".git" || e.name === "node_modules") continue;
+      if (e.isDirectory()) recorrer(ruta);
+      else if (statSync(ruta).size > limite)
+        problemas.push({ tipo: "despliegue", firma: `despliegue: archivo de más de ${cfg.limiteArchivoMB} MB`, detalle: `${rel} (${(statSync(ruta).size / 1048576).toFixed(1)} MB)` });
+    }
+  };
+  recorrer(join(carpeta, cfg.salida));
+  return problemas;
+}
+
+// ---------- 3. Enlaces a archivos que no existen (se mira el HTML generado) ----------
+export function recursosRotos(carpeta: string, paginas: string[]): Problema[] {
+  const problemas: Problema[] = [];
+  for (const pagina of paginas) {
+    const ruta = join(carpeta, pagina);
+    if (!existsSync(ruta)) {
+      continue; // la página ya no existe (p. ej. una noticia pasada a borrador): no es un fallo por sí mismo
+    }
+    const html = readFileSync(ruta, "utf-8");
+    const urls = new Set<string>();
+    for (const m of html.matchAll(/\s(?:src|href|data-src|poster)="([^"]+)"/g)) urls.add(m[1]);
+    for (const m of html.matchAll(/\ssrcset="([^"]+)"/g)) m[1].split(",").forEach((s) => urls.add(s.trim().split(/\s+/)[0]));
+    for (const u of urls) {
+      if (/^(https?:|mailto:|tel:|data:|#|\/\/|javascript:)/.test(u) || !u) continue;
+      // un enlace con «%» suelto (p. ej. un texto pegado) no se puede decodificar: se mira tal cual
+      let sinQuery = u.split(/[?#]/)[0];
+      try {
+        sinQuery = decodeURIComponent(sinQuery);
+      } catch {
+        /* se queda tal cual */
+      }
+      // «/img/x.jpg» va desde la raíz de la web; «img/x.jpg» o «../x.jpg», desde la carpeta de la página
+      const limpia = sinQuery.startsWith("/") ? sinQuery.slice(1) : posix.normalize(posix.join(posix.dirname(pagina), sinQuery));
+      if (!limpia || !/\.(jpe?g|png|webp|avif|gif|svg|css|js|woff2?|pdf|mp4)$/i.test(limpia)) continue;
+      if (!existsSync(join(carpeta, limpia)))
+        problemas.push({ tipo: "recurso-roto", firma: `recurso-roto: ${tipoDePagina(pagina)} enlaza un archivo que no existe`, detalle: `${pagina} → ${limpia}` });
+    }
+  }
+  return problemas;
+}
+
+// ---------- 4 a 7. Mirar las páginas en un navegador ----------
+const TIPOS: Record<string, string> = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".json": "application/json", ".woff2": "font/woff2" };
+
+/** Servidor local que imita a Cloudflare: /pintura sirve pintura.html. */
+export function servir(carpeta: string): Promise<{ server: Server; url: string }> {
+  const server = createServer((req, res) => {
+    let ruta = (req.url ?? "/").split("?")[0];
+    try {
+      ruta = decodeURIComponent(ruta);
+    } catch {
+      /* «%» suelto: se busca tal cual (y no existirá) */
+    }
+    let p = join(carpeta, ruta);
+    if (existsSync(p) && statSync(p).isDirectory()) p = join(p, "index.html");
+    if (!existsSync(p) && existsSync(p + ".html")) p += ".html";
+    if (!existsSync(p)) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { "content-type": TIPOS[extname(p).toLowerCase()] ?? "application/octet-stream" });
+    createReadStream(p).pipe(res);
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${(server.address() as any).port}` })));
+}
+
+
+// Se manda al navegador como texto (tsx añade ayudas al compilar funciones que el navegador no tiene).
+// Muchas webs ponen «overflow-x: clip» en html/body: la barra horizontal no sale, pero lo que se pasa
+// del borde se corta y no se ve. Por eso no basta con mirar el ancho de la página: se busca cualquier
+// texto o foto visible que acabe fuera de la pantalla. Lo que está dentro de un carrusel que se
+// desliza (overflow-x: auto/scroll) no cuenta, porque está fuera a propósito.
+const MEDIR = String.raw`(() => {
+          // Muchas webs ponen «overflow-x: clip» en html/body: la barra horizontal no sale, pero lo que se pasa
+          // del borde se corta y no se ve. Por eso no basta con mirar el ancho de la página: se busca cualquier
+          // texto o foto visible que acabe fuera de la pantalla. Lo que está dentro de un carrusel que se
+          // desliza (overflow-x: auto/scroll) no cuenta, porque está fuera a propósito.
+          const ancho = document.documentElement.clientWidth;
+          let culpable = "", exceso = 0, trozo = "";
+          const visible = (el) => {
+            const st = getComputedStyle(el);
+            return st.visibility !== "hidden" && st.display !== "none" && Number(st.opacity) > 0;
+          };
+          for (const el of Array.from(document.body.querySelectorAll("*")).reverse()) {
+            const conTexto = Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim());
+            if (!conTexto && el.tagName !== "IMG") continue;
+            const caja = el.getBoundingClientRect();
+            // el texto puede salirse de su caja (una caja de bloque mide lo que la pantalla aunque el texto
+            // siga de largo, con nowrap o una palabra sin espacios): se mide el propio texto, no la caja
+            let b = caja;
+            if (conTexto) {
+              const r = document.createRange();
+              for (const n of el.childNodes) {
+                if (n.nodeType !== 3 || !n.textContent.trim()) continue;
+                r.selectNodeContents(n);
+                const t = r.getBoundingClientRect();
+                if (t.right > b.right) b = { left: Math.min(b.left, t.left), right: t.right, width: caja.width, height: caja.height };
+              }
+            }
+            if (b.width === 0 || b.height === 0 || b.right <= ancho + 1) continue;
+            if (b.left >= ancho) continue; // entero fuera: es un menú o una diapositiva escondida, no un desborde
+            let anc = el, dentroDeCarrusel = false, oculto = !visible(el);
+            while (!oculto && (anc = anc.parentElement) && anc !== document.documentElement) {
+              const st = getComputedStyle(anc);
+              if (["auto", "scroll"].includes(st.overflowX)) { dentroDeCarrusel = true; break; }
+              if (!visible(anc)) oculto = true;
+            }
+            // texto cortado a propósito dentro de su caja («…», overflow: hidden): no se sale de la pantalla
+            // (html y body no cuentan: si cortan ellos, es justo el desborde que se busca)
+            if (b !== caja) for (let a = el; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
+              const st = getComputedStyle(a);
+              if (["hidden", "clip"].includes(st.overflowX) && a.getBoundingClientRect().right <= ancho + 1) { oculto = true; break; }
+            }
+            if (dentroDeCarrusel || oculto) continue;
+            el.setAttribute("data-torpe-culpable", ""); // para localizar.ts
+            culpable = el.tagName.toLowerCase() + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/)[0] : "");
+            exceso = Math.round(b.right - ancho);
+            trozo = el.tagName === "IMG" ? "foto " + (el.getAttribute("src") || "") : (el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 80);
+            break;
+          }
+          const texto = document.body.innerText;
+          const raro = (texto.match(/\b(None|undefined|NaN)\b|\[object Object\]|(?<![\w-])null(?![\w-])/) ?? [])[0] ?? "";
+          // fotos visibles ya cargadas: tamaño real, tamaño de la caja y cómo se ajustan (lo cuenta recorte.ts)
+          const fotos = Array.from(document.images).filter((i) => i.complete && i.naturalWidth && i.offsetWidth && visible(i))
+            .map((i) => ({ src: i.getAttribute("src") || "", nw: i.naturalWidth, nh: i.naturalHeight, w: i.offsetWidth, h: i.offsetHeight, ajuste: getComputedStyle(i).objectFit }));
+          return { sale: !!culpable, culpable, raro, ancho: exceso, trozo, fotos };
+        })()`;
+
+export async function mirarEnNavegador(browser: Browser, url: string, paginas: string[]): Promise<Problema[]> {
+  const problemas: Problema[] = [];
+  for (const [nombrePantalla, viewport] of Object.entries(PANTALLAS)) {
+    const ctx = await browser.newContext({ viewport, reducedMotion: "reduce" });
+    for (const pagina of paginas) {
+      const page = await ctx.newPage();
+      page.on("pageerror", (e) => problemas.push({ tipo: "error-js", firma: `error-js: ${tipoDePagina(pagina)}: ${e.message.split("\n")[0].slice(0, 90)}`, detalle: e.message.slice(0, 300) }));
+      // lo que la página pide al abrirse (fotos o datos que pone el JavaScript, como en Tierra Llana) y no existe:
+      // en las webs que se generan esto ya lo ve recursosRotos() en el HTML; aquí sale aunque no esté en el HTML
+      page.on("response", (res) => {
+        const tipo = res.request().resourceType();
+        if (res.status() === 404 && res.url().startsWith(url) && ["image", "media", "script", "stylesheet", "font", "fetch", "xhr"].includes(tipo)) {
+          const ruta = decodeURIComponent(res.url().slice(url.length + 1).split("?")[0]);
+          problemas.push({ tipo: "recurso-roto", firma: `recurso-roto: ${tipoDePagina(pagina)} enlaza un archivo que no existe`, detalle: `${pagina} → ${ruta}` });
+        }
+      });
+      page.on("dialog", async (d) => {
+        problemas.push({ tipo: "ejecuta-codigo", firma: "ejecuta-codigo: un texto del panel se ejecuta como código en la página", detalle: `aviso «${d.message()}»` });
+        await d.dismiss().catch(() => {});
+      });
+      try {
+        await page.goto(`${url}/${pagina.replace(/(^|\/)index\.html$/, "$1")}`, { waitUntil: "load", timeout: 30_000 });
+        await page.waitForTimeout(400);
+        // las fotos que cargan tarde («lazy», solo al bajar) se piden ya, para ver si existen
+        if (await page.evaluate(`(() => { const l = [...document.querySelectorAll('img[loading="lazy"]')]; l.forEach((i) => (i.loading = "eager")); return l.length; })()`)) await page.waitForTimeout(400);
+        const r = (await page.evaluate(MEDIR)) as { sale: boolean; culpable: string; raro: string; ancho: number; trozo: string; fotos: FotoMedida[] };
+        for (const f of fotosRecortadas(r.fotos))
+          problemas.push({ tipo: "foto-recortada", firma: `foto-recortada: ${tipoDePagina(pagina)} en ${nombrePantalla} (${f.src})`, detalle: `${f.src} · se corta el ${f.oculto} % de la foto · ${pagina}` });
+        if (r.sale) {
+          const arreglo = String(await page.evaluate(LOCALIZAR).catch(() => "")) || undefined;
+          problemas.push({ tipo: "se-sale", firma: `se-sale: ${tipoDePagina(pagina)} en ${nombrePantalla} (${r.culpable || "?"})`, detalle: `${r.ancho}px fuera de la pantalla · ${pagina} · «${r.trozo}»`, arreglo });
+        }
+        if (r.raro) problemas.push({ tipo: "texto-tecnico", firma: `texto-tecnico: «${r.raro}» en ${tipoDePagina(pagina)}`, detalle: r.raro });
+      } catch (e: any) {
+        problemas.push({ tipo: "no-carga", firma: `no-carga: ${tipoDePagina(pagina)}`, detalle: String(e.message).slice(0, 200) });
+      }
+      await page.close();
+    }
+    await ctx.close();
+  }
+  return problemas;
+}
+
+/** Quita repetidos (el mismo fallo en móvil y ordenador cuenta como dos firmas distintas a propósito). */
+export function unicos(ps: Problema[]): Problema[] {
+  const vistos = new Map<string, Problema>();
+  for (const p of ps) if (!vistos.has(p.firma)) vistos.set(p.firma, p);
+  return [...vistos.values()];
+}
+
+/**
+ * Para agrupar fallos, una noticia o un proyecto concreto cuentan como «su tipo de página»:
+ * noticias/feria-de-productos/index.html → noticias/*. Así el mismo fallo en dos noticias es uno solo.
+ */
+export function tipoDePagina(pagina: string): string {
+  const partes = pagina.split("/");
+  return partes.length >= 3 ? `${partes[0]}/*` : pagina;
+}
+
+/** Huella de cada página HTML generada, para saber cuáles cambian con cada prueba. */
+export function huellas(carpetaSalida: string): Map<string, string> {
+  const h = new Map<string, string>();
+  const recorrer = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      if (e.name === "node_modules" || e.name === ".git") continue;
+      const ruta = join(dir, e.name);
+      if (e.isDirectory()) recorrer(ruta);
+      else if (e.name.endsWith(".html")) h.set(relative(carpetaSalida, ruta).split("\\").join("/"), createHash("md5").update(readFileSync(ruta)).digest("hex"));
+    }
+  };
+  recorrer(carpetaSalida);
+  return h;
+}
+
+/**
+ * Qué páginas abrir en el navegador tras un cambio. Si la web se genera, las que han cambiado (las del
+ * panel de «paginas» primero). Si no se genera (HTML ya hecho que lee los datos al abrirse, como Tierra
+ * Llana), el HTML no cambia nunca: se miran sus páginas principales, que son las que leen los datos.
+ */
+export function paginasQueMirar(cfg: { construir: string; paginas?: string[]; maxPaginas?: number }, base: Map<string, string>, ahora: Map<string, string>): string[] {
+  const max = cfg.maxPaginas ?? 6;
+  if (!cfg.construir.trim()) return (cfg.paginas ?? ["index.html"]).slice(0, max);
+  const cambiadas = [...ahora].filter(([p, h]) => base.get(p) !== h).map(([p]) => p);
+  const prioridad = (p: string) => (cfg.paginas?.includes(p) ? 0 : 1);
+  return cambiadas.sort((a, b) => prioridad(a) - prioridad(b) || a.localeCompare(b)).slice(0, max);
+}

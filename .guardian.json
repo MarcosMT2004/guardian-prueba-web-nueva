@@ -1,0 +1,8 @@
+{
+  "nombre": "Prueba Guardián",
+  "construir": "node build.mjs",
+  "panel": ".pages.yml",
+  "salida": "dist",
+  "paginas": ["index.html"],
+  "limiteArchivoMB": 25
+}
