@@ -28,7 +28,6 @@ const html = `<!doctype html>
     <img src="${esc(datos.foto)}" alt="${esc(datos.foto_alt)}">
     <div class="portada__texto">
       <h1>${esc(datos.titulo)}</h1>
-      <p class="lema">${esc(datos.lema)}</p>
     </div>
   </header>
   <main>
