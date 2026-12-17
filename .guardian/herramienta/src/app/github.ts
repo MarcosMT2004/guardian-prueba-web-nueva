@@ -1,0 +1,524 @@
+// Lectura de GitHub. La app solo escribe en una web proponiendo cambios con una pull request (al final).
+// Usa la API REST con un token: GITHUB_TOKEN o GH_TOKEN, o el de la herramienta «gh» si está instalada.
+// Sin token solo se pueden leer repositorios públicos, y GitHub limita a 60 consultas por hora.
+//
+// Lo que ya no puede cambiar (una ejecución terminada, su aviso) se guarda en datos/cache/ para no
+// pedirlo otra vez; lo demás se guarda 1 minuto en memoria.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { avisoAResultado, avisoDelRegistro } from "./aviso.js";
+import { leerZip } from "./zip.js";
+import { explicarError, type ErrorExplicado } from "./error-guardian.js";
+import { ARCHIVO_VERSION, entradasDelArbol, type VersionGuardian } from "./instalar.js";
+import type { EjecucionPublicar } from "./publicado.js";
+import type { Resultado } from "../guardian/resultado.js";
+import { type Arreglo, frasesDelArreglo } from "../guardian/arreglos.js";
+import type { Vigilancia } from "../vigilar/vigilar.js";
+import { fechaCaducidadToken, problemasDelVigilante, type ProblemaVigilante } from "./vigilante.js";
+
+// GITHUB_API solo se cambia en las pruebas, para hablar con un GitHub de mentira
+const API = process.env.GITHUB_API ?? "https://api.github.com";
+let tokenGuardado: string | null | undefined;
+
+/** Donde la pantalla «Token de GitHub» guarda el token. No se sube a GitHub (.gitignore). */
+export const ARCHIVO_TOKEN = join("datos", "token-github.txt");
+
+export function token(): string | null {
+  if (tokenGuardado !== undefined) return tokenGuardado;
+  tokenGuardado = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || (existsSync(ARCHIVO_TOKEN) ? readFileSync(ARCHIVO_TOKEN, "utf-8").trim() : "") || null;
+  if (!tokenGuardado) {
+    try {
+      tokenGuardado = execFileSync("gh", ["auth", "token"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
+    } catch {
+      tokenGuardado = null;
+    }
+  }
+  return tokenGuardado;
+}
+
+export class ErrorGitHub extends Error {
+  constructor(public estado: number, mensaje: string) {
+    super(mensaje);
+  }
+}
+
+const memoria = new Map<string, { hasta: number; leido: number; valor: unknown }>();
+const CACHE_DIR = "datos/cache";
+
+// Ronda 5, mejora 5: «modo sin internet» (para enseñar la app sin depender de la wifi ni de GitHub):
+// se usa solo lo que ya hay guardado en este ordenador y nunca se llama a GitHub.
+const ARCHIVO_SIN_INTERNET = join("datos", "sin-internet");
+let sinInternet = process.env.GUARDIAN_SIN_INTERNET === "1" || existsSync(ARCHIVO_SIN_INTERNET);
+export function modoSinInternet(activar?: boolean): boolean {
+  if (activar !== undefined) sinInternet = activar;
+  return sinInternet;
+}
+
+let tokenCaduca: Date | undefined;
+/** Cuándo caduca el token de la app, según la última respuesta de GitHub (undefined: no caduca o no se sabe). */
+export const caducidadDelToken = () => tokenCaduca;
+
+async function pedir(ruta: string, como: "json" | "binario" | "texto" = "json"): Promise<any> {
+  if (sinInternet) throw new ErrorGitHub(0, "Modo sin internet: solo se enseña lo que ya estaba guardado");
+  const t = token();
+  const r = await fetch(ruta.startsWith("http") ? ruta : API + ruta, {
+    headers: { Accept: como === "json" ? "application/vnd.github+json" : "*/*", "User-Agent": "guardian-app", "X-GitHub-Api-Version": "2022-11-28", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
+    redirect: "follow",
+  });
+  // ronda 6, mejora 1: GitHub dice en cada respuesta cuándo caduca el token (si caduca)
+  const caduca = fechaCaducidadToken(r.headers.get("github-authentication-token-expiration"));
+  if (caduca) tokenCaduca = caduca;
+  if (!r.ok) throw new ErrorGitHub(r.status, `GitHub respondió ${r.status} a ${ruta}`);
+  if (como === "binario") return Buffer.from(await r.arrayBuffer());
+  if (como === "texto") return r.text();
+  return r.json();
+}
+
+// Mejora 1 de la ronda 5 (pantallas al instante): lo leído se guarda en memoria y en disco. Si ya ha
+// caducado, se da al momento lo que se sabía y se pide lo nuevo por detrás; la pantalla dice de cuándo es.
+const ARCHIVO_MEMORIA = process.env.GUARDIAN_CACHE_DISCO ?? join(CACHE_DIR, "memoria.json");
+const enCamino = new Map<string, Promise<unknown>>();
+let masViejo = 0; // lo más antiguo que se ha servido desde la última pantalla (en ms desde 1970)
+
+function cargarMemoria() {
+  if (memoria.size || !existsSync(ARCHIVO_MEMORIA)) return;
+  try {
+    for (const [k, v] of Object.entries(JSON.parse(readFileSync(ARCHIVO_MEMORIA, "utf-8")))) memoria.set(k, v as any);
+  } catch {
+    /* archivo roto: se empieza de cero */
+  }
+}
+
+let guardando: NodeJS.Timeout | undefined;
+function guardarMemoria() {
+  clearTimeout(guardando);
+  guardando = setTimeout(() => {
+    mkdirSync(join(ARCHIVO_MEMORIA, ".."), { recursive: true });
+    writeFileSync(ARCHIVO_MEMORIA, JSON.stringify(Object.fromEntries(memoria)));
+  }, 200);
+  guardando.unref();
+}
+
+function traer(ruta: string, segundos: number): Promise<unknown> {
+  if (!enCamino.has(ruta))
+    enCamino.set(
+      ruta,
+      pedir(ruta)
+        .then((valor) => {
+          memoria.set(ruta, { hasta: Date.now() + segundos * 1000, leido: Date.now(), valor });
+          guardarMemoria();
+          return valor;
+        })
+        .finally(() => enCamino.delete(ruta)),
+    );
+  return enCamino.get(ruta)!;
+}
+
+/** Igual que pedir(), pero con lo guardado: al día, se da; caducado, se da igual y se pone al día por detrás. */
+export async function pedirConCache(ruta: string, segundos = 60): Promise<any> {
+  cargarMemoria();
+  const c = memoria.get(ruta);
+  if (!c) return traer(ruta, segundos);
+  if (c.hasta <= Date.now() && !sinInternet) traer(ruta, segundos).catch(() => {}); // por detrás; si falla, se queda lo de antes
+  if (!masViejo || c.leido < masViejo) masViejo = c.leido;
+  return c.valor;
+}
+
+/** Segundos que tiene lo más antiguo que se ha enseñado desde la última vez que se preguntó (0 si todo es nuevo). */
+export function edadDeLoServido(): number {
+  const edad = masViejo ? (Date.now() - masViejo) / 1000 : 0;
+  masViejo = 0;
+  return edad;
+}
+
+export function vaciarCache() {
+  memoria.clear();
+  fallosRecientes.clear(); // «Actualizar» vuelve a intentar también lo que falló
+  masViejo = 0;
+  if (existsSync(ARCHIVO_MEMORIA)) writeFileSync(ARCHIVO_MEMORIA, "{}");
+}
+
+/** Guarda el token en este ordenador y comprueba que GitHub lo acepta. Devuelve el usuario o un error. */
+export async function guardarToken(t: string): Promise<{ usuario?: string; error?: string }> {
+  t = t.trim();
+  if (!/^(github_pat_|ghp_)[A-Za-z0-9_]{20,}$/.test(t)) return { error: "Eso no parece un token de GitHub: empieza por «github_pat_» o «ghp_»." };
+  const r = await fetch(`${API}/user`, { headers: { Authorization: `Bearer ${t}`, "User-Agent": "guardian-app", Accept: "application/vnd.github+json" } }).catch(() => undefined);
+  if (!r) return { error: "No se ha podido llegar a GitHub. Mira la conexión a internet." };
+  if (r.status === 401) return { error: "GitHub dice que ese token no vale (puede que haya caducado o esté mal copiado)." };
+  const usuario = r.ok ? ((await r.json()) as any).login : undefined;
+  mkdirSync("datos", { recursive: true });
+  writeFileSync(ARCHIVO_TOKEN, t + "\n", { mode: 0o600 });
+  tokenGuardado = t;
+  memoria.clear();
+  return { usuario };
+}
+
+export function borrarToken() {
+  if (existsSync(ARCHIVO_TOKEN)) writeFileSync(ARCHIVO_TOKEN, "");
+  tokenGuardado = undefined;
+  memoria.clear();
+}
+
+async function existe(ruta: string): Promise<boolean> {
+  try {
+    await pedirConCache(ruta, 300);
+    return true;
+  } catch (e) {
+    if (e instanceof ErrorGitHub && e.estado === 404) return false;
+    throw e;
+  }
+}
+
+export interface EstadoRepo {
+  repo: string;
+  url: string;
+  privado: boolean;
+  ramaPrincipal: string;
+  guardianInstalado: boolean;
+  ramaContenido: boolean;
+  /** Versión de la herramienta que lleva la web (.guardian/version.json); null si no la apunta. */
+  version?: VersionGuardian | null;
+  /** La dirección de la web publicada, si está puesta en GitHub («Website» del repositorio). */
+  web?: string;
+}
+
+export async function estadoRepo(repo: string): Promise<EstadoRepo> {
+  const r = await pedirConCache(`/repos/${repo}`, 300);
+  const [guardianInstalado, ramaContenido] = await Promise.all([existe(`/repos/${repo}/contents/.github/workflows/guardian.yml?ref=main`), existe(`/repos/${repo}/branches/contenido`)]);
+  let version: VersionGuardian | null | undefined;
+  if (guardianInstalado) {
+    const v = await leerArchivo(repo, ARCHIVO_VERSION).catch(() => undefined);
+    version = v ? JSON.parse(v) : null;
+  }
+  return { repo, url: r.html_url, privado: r.private, ramaPrincipal: r.default_branch, guardianInstalado, ramaContenido, version, web: r.homepage || undefined };
+}
+
+/** Un cambio que pasó por el Guardián, tal como lo enseña el historial. */
+export interface Paso {
+  id: number;
+  url: string;
+  fecha: string;
+  rama: string;
+  titulo: string; // mensaje del commit («Update datos/fotografia.json (via Pages CMS)»)
+  autor: string;
+  estado: "en-curso" | "publicado" | "publicado-con-avisos" | "frenado" | "sin-cambios" | "sincronizado" | "agrupado" | "error" | "esperando";
+  resultado?: Resultado;
+  /** Por qué no hay aviso: GitHub falló al leerlo (se reintenta) o ya no está (borrado a los 90 días o Guardián antiguo). */
+  sinAviso?: "error" | "no-guardado";
+  /** Si la ejecución falló: qué paso y qué hacer, en palabras normales (ronda 5, mejora 7). */
+  error?: ErrorExplicado;
+  segundos?: number;
+  /** El cambio revisado (ronda 6, mejora 1: saber si un guardado del panel se ha quedado sin revisar). */
+  sha?: string;
+}
+
+/** Las últimas ejecuciones del Guardián en un repositorio. Las terminadas se completan con su aviso. */
+export async function historial(repo: string, cuantas = 25): Promise<Paso[]> {
+  const datos = await pedirConCache(`/repos/${repo}/actions/workflows/guardian.yml/runs?per_page=${cuantas}`, 30);
+  return Promise.all((datos.workflow_runs as any[]).map((run) => paso(repo, run)));
+}
+
+const CACHE = "datos/cache";
+const fallosRecientes = new Map<number, number>();
+
+async function paso(repo: string, run: any): Promise<Paso> {
+  const base: Paso = {
+    id: run.id,
+    url: run.html_url,
+    fecha: run.run_started_at ?? run.created_at,
+    rama: run.head_branch,
+    titulo: run.display_title ?? run.head_commit?.message?.split("\n")[0] ?? "",
+    autor: run.head_commit?.author?.name ?? run.actor?.login ?? "",
+    estado: "en-curso",
+    sha: run.head_sha,
+    segundos: run.updated_at && run.run_started_at ? Math.round((Date.parse(run.updated_at) - Date.parse(run.run_started_at)) / 1000) : undefined,
+  };
+  if (run.status !== "completed") return base;
+  if (run.head_branch !== "contenido") {
+    if (run.conclusion === "success") return { ...base, estado: "sincronizado" };
+    return { ...base, estado: "error", error: await errorDe(repo, run).catch(() => undefined) };
+  }
+
+  const archivo = join(CACHE, repo.replace("/", "__"), `${run.id}.json`);
+  if (existsSync(archivo)) {
+    const guardado = JSON.parse(readFileSync(archivo, "utf-8"));
+    // los guardados antes del 12-12 sin aviso ni motivo se vuelven a leer (podían ser un fallo de GitHub o un «agrupado»)
+    // y los errores sin explicar (antes del 12-12 por la noche)
+    const viejo = (!guardado.resultado && !guardado.sinAviso && guardado.estado !== "agrupado") || (guardado.estado === "error" && !guardado.error);
+    if (!viejo) return { ...base, ...guardado };
+  }
+
+  let resultado: Resultado | undefined;
+  let agrupado = false;
+  let fallo = false;
+  // si falló hace poco, no se vuelve a intentar en cada pantalla (sería lento): cada 5 minutos como mucho
+  const ultimoFallo = fallosRecientes.get(run.id);
+  if (ultimoFallo && Date.now() - ultimoFallo < 5 * 60 * 1000) return { ...base, estado: run.conclusion === "success" ? "publicado" : "error", sinAviso: "error" };
+  try {
+    resultado = await resultadoDelArtefacto(repo, run.id);
+    if (!resultado) ({ resultado, agrupado } = await resultadoDelRegistro(repo, run.id));
+  } catch {
+    fallo = true; // GitHub no respondió: no se guarda, y se vuelve a intentar dentro de 5 minutos
+    fallosRecientes.set(run.id, Date.now());
+  }
+  // «agrupado»: el Guardián esperó, vio que el cliente había guardado algo más nuevo y lo revisó todo junto en la siguiente
+  const estado: Paso["estado"] = agrupado ? "agrupado" : (resultado?.veredicto ?? (run.conclusion === "success" ? "publicado" : "error"));
+  let estadoFinal = estado;
+  let error: ErrorExplicado | undefined;
+  if (estado === "error") {
+    error = await errorDe(repo, run).catch(() => undefined);
+    if (error?.frenado) estadoFinal = "frenado"; // se frenó, aunque no se pudo leer el aviso
+  }
+  const sinAviso: Paso["sinAviso"] = fallo ? "error" : !resultado && !agrupado ? "no-guardado" : undefined;
+  const extra = { estado: estadoFinal, resultado, ...(sinAviso ? { sinAviso } : {}), ...(error && !error.frenado ? { error } : {}) };
+  if (!fallo) {
+    mkdirSync(join(CACHE, repo.replace("/", "__")), { recursive: true });
+    writeFileSync(archivo, JSON.stringify(extra));
+  }
+  return { ...base, ...extra };
+}
+
+/** Qué paso falló en una ejecución, en palabras normales. */
+async function errorDe(repo: string, run: any): Promise<ErrorExplicado> {
+  const j = await pedir(`/repos/${repo}/actions/runs/${run.id}/jobs`);
+  const fallidos = (j.jobs as any[]).flatMap((t) => (t.steps ?? []).filter((p: any) => p.conclusion === "failure").map((p: any) => p.name as string));
+  const tiempo = (j.jobs as any[]).some((t) => t.conclusion === "timed_out") ? "timed_out" : run.conclusion;
+  return explicarError(fallidos, tiempo);
+}
+
+/** Los archivos de un artefacto («guardian» si no se dice otro) de una ejecución (o undefined si no hay o caducó). */
+async function zipDelArtefacto(repo: string, id: number, nombre = "guardian"): Promise<Map<string, Buffer> | undefined> {
+  const a = await pedir(`/repos/${repo}/actions/runs/${id}/artifacts`);
+  const art = (a.artifacts as any[]).find((x) => x.name === nombre && !x.expired);
+  if (!art) return undefined;
+  return leerZip(await pedir(`/repos/${repo}/actions/artifacts/${art.id}/zip`, "binario"));
+}
+
+/**
+ * Una imagen del artefacto de una ejecución (comparacion.png, panel.png…), guardada en disco: un artefacto
+ * no cambia nunca, así que solo se baja una vez (segunda tanda, mejora 1: la vista previa en la app).
+ */
+export async function imagenDelArtefacto(repo: string, id: number, nombre: string): Promise<Buffer | undefined> {
+  if (!/^[\w-]+\.png$/.test(nombre)) return undefined;
+  const archivo = join(CACHE_DIR, "artefactos", repo.replace("/", "__"), String(id), nombre);
+  if (existsSync(archivo)) return readFileSync(archivo);
+  const zip = await zipDelArtefacto(repo, id);
+  const png = zip?.get(nombre) ?? zip?.get(`capturas/${nombre}`);
+  if (!png) return undefined;
+  mkdirSync(join(archivo, ".."), { recursive: true });
+  writeFileSync(archivo, png);
+  return png;
+}
+
+/**
+ * El arreglo con un clic que dejó el Guardián en una ejecución (segunda tanda, mejora 2): los archivos ya
+ * arreglados (dentro de `arreglo/` en el artefacto) y si siguen valiendo. Si el cliente ha vuelto a guardar
+ * alguno de esos archivos después, el arreglo partiría de una versión vieja y desharía lo nuevo: no vale.
+ */
+export async function arregloDeEjecucion(repo: string, id: number, rama = "contenido"): Promise<{ archivos: Map<string, Buffer>; frases: string[]; cambiados: string[] } | undefined> {
+  const zip = await zipDelArtefacto(repo, id);
+  const json = zip?.get("arreglo/arreglo.json");
+  if (!zip || !json) return undefined;
+  const a = JSON.parse(json.toString("utf-8")) as Arreglo;
+  const archivos = new Map<string, Buffer>();
+  for (const [ruta, datos] of zip) if (ruta.startsWith("arreglo/") && ruta !== "arreglo/arreglo.json") archivos.set(ruta.slice("arreglo/".length), datos);
+  const cambiados: string[] = [];
+  for (const [ruta, huella] of Object.entries(a.huellas)) {
+    const ahora = await pedir(`/repos/${repo}/contents/${ruta.split("/").map(encodeURIComponent).join("/")}?ref=${rama}`).catch(() => undefined);
+    if (ahora?.sha !== huella) cambiados.push(ruta);
+  }
+  return { archivos, frases: frasesDelArreglo(a), cambiados };
+}
+
+/** Estado de un flujo en GitHub: «active», «disabled_inactivity», «disabled_manually»… (ronda 6, mejora 1). */
+export async function estadoFlujo(repo: string, flujo: string): Promise<{ estado: string; url: string } | undefined> {
+  const f = await pedirConCache(`/repos/${repo}/actions/workflows/${flujo}`, 600).catch((e) => {
+    if (e instanceof ErrorGitHub && e.estado === 404) return undefined;
+    throw e;
+  });
+  return f ? { estado: f.state, url: f.html_url } : undefined;
+}
+
+/** El último cambio de una rama: quién lo subió (mensaje), cuándo y su huella (ronda 6, mejora 1). */
+export async function cabezaDeRama(repo: string, rama: string): Promise<{ sha: string; mensaje: string; fecha: string } | undefined> {
+  const b = await pedirConCache(`/repos/${repo}/branches/${rama}`, 60).catch(() => undefined);
+  return b ? { sha: b.commit.sha, mensaje: b.commit.commit.message, fecha: b.commit.commit.committer?.date ?? b.commit.commit.author?.date } : undefined;
+}
+
+/** Dónde corre la vigilancia diaria de las webs publicadas (segunda tanda, mejora 3): tfm es público. */
+export const REPO_VIGILANCIA = process.env.GUARDIAN_REPO_VIGILANCIA ?? "MarcosMT2004/tfm";
+const vigilancias = new Map<number, InformeVigilancia>();
+export interface InformeVigilancia {
+  fecha: string;
+  url: string; // la ejecución en GitHub
+  webs: Vigilancia[];
+}
+
+/** La última vigilancia terminada (o undefined si todavía no ha corrido ninguna). */
+export async function ultimaVigilancia(repo = REPO_VIGILANCIA): Promise<InformeVigilancia | undefined> {
+  const runs = await pedirConCache(`/repos/${repo}/actions/workflows/vigilar.yml/runs?status=completed&per_page=1`, 600);
+  const run = (runs.workflow_runs as any[])[0];
+  if (!run) return undefined;
+  if (!vigilancias.has(run.id)) {
+    const json = (await zipDelArtefacto(repo, run.id, "vigilancia"))?.get("vigilancia.json");
+    if (!json) return undefined;
+    vigilancias.set(run.id, { fecha: run.run_started_at, url: run.html_url, webs: JSON.parse(json.toString("utf-8")).webs });
+  }
+  return vigilancias.get(run.id);
+}
+
+/**
+ * Lanza un flujo de GitHub Actions de una web (segunda tanda, mejora 5: «Deshacer» desde la app). No cambia
+ * nada por sí mismo: el flujo hace el trabajo y deja su historia en GitHub. Hace falta permiso «Actions».
+ */
+export async function lanzarFlujo(repo: string, flujo: string, rama: string, entradas: Record<string, string> = {}): Promise<void> {
+  await enviar(`/repos/${repo}/actions/workflows/${flujo}/dispatches`, "POST", { ref: rama, inputs: entradas });
+  memoria.clear(); // el historial cambia: que se vuelva a leer
+}
+
+async function resultadoDelArtefacto(repo: string, id: number): Promise<Resultado | undefined> {
+  const zip = await zipDelArtefacto(repo, id);
+  if (!zip) return undefined;
+  const json = zip.get("resultado.json");
+  if (json) return JSON.parse(json.toString("utf-8"));
+  const md = zip.get("aviso.md");
+  return md ? avisoAResultado(md.toString("utf-8")) : undefined;
+}
+
+async function resultadoDelRegistro(repo: string, id: number): Promise<{ resultado?: Resultado; agrupado: boolean }> {
+  const j = await pedir(`/repos/${repo}/actions/runs/${id}/jobs`);
+  const trabajo = (j.jobs as any[]).find((x) => x.name === "revisar");
+  if (!trabajo) return { agrupado: false };
+  if (trabajo.conclusion === "skipped") return { agrupado: true };
+  const aviso = avisoDelRegistro(await pedir(`/repos/${repo}/actions/jobs/${trabajo.id}/logs`, "texto"));
+  return { resultado: aviso ? avisoAResultado(aviso) : undefined, agrupado: false };
+}
+
+// ---------- Escribir (solo con pull requests) ----------
+// La app no cambia nunca una web directamente: deja los cambios en una rama nueva y abre una pull
+// request. Marcos la mira en GitHub y decide si la acepta. Hace falta un token con permiso para
+// «Contents», «Pull requests» y «Workflows» de escritura (Workflows hace falta para cambiar .github/workflows).
+
+/** Ronda 5, mejora 10: ramas que dejó la app («guardian-…») cuya pull request ya se cerró o aceptó. */
+export async function ramasViejas(repo: string): Promise<string[]> {
+  const dueno = repo.split("/")[0];
+  const ramas = ((await pedirConCache(`/repos/${repo}/branches?per_page=100`, 300)) as any[]).map((b) => b.name as string).filter((n) => /^guardian-[\w-]+$/.test(n));
+  const viejas: string[] = [];
+  for (const rama of ramas) {
+    const prs = (await pedirConCache(`/repos/${repo}/pulls?head=${dueno}:${rama}&state=all`, 300)) as any[];
+    if (prs.length && prs.every((p) => p.state === "closed")) viejas.push(rama);
+  }
+  return viejas;
+}
+
+/** Borra esas ramas (la app nunca toca otras). Devuelve las borradas. */
+export async function borrarRamasViejas(repo: string): Promise<string[]> {
+  const viejas = await ramasViejas(repo);
+  for (const rama of viejas) await enviar(`/repos/${repo}/git/refs/heads/${rama}`, "DELETE");
+  vaciarCache();
+  return viejas;
+}
+
+async function enviar(ruta: string, metodo: "POST" | "PATCH" | "DELETE", cuerpo?: unknown): Promise<any> {
+  if (sinInternet) throw new ErrorGitHub(0, "Modo sin internet: no se puede proponer nada a GitHub");
+  const t = token();
+  if (!t) throw new ErrorGitHub(401, "Hace falta un token de GitHub para proponer cambios");
+  const r = await fetch(API + ruta, {
+    method: metodo,
+    headers: { Accept: "application/vnd.github+json", "User-Agent": "guardian-app", "X-GitHub-Api-Version": "2022-11-28", Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
+    body: cuerpo === undefined ? undefined : JSON.stringify(cuerpo),
+  });
+  if (!r.ok) throw new ErrorGitHub(r.status, `GitHub respondió ${r.status} a ${metodo} ${ruta}: ${(await r.text()).slice(0, 200)}`);
+  return r.status === 204 ? {} : r.json();
+}
+
+/**
+ * Un archivo de texto de la web (rama main), o undefined si no está. Con `fresco`, sin usar lo guardado:
+ * hace falta al proponer un cambio, para no partir de una versión vieja y deshacer lo que hubiera.
+ */
+export async function leerArchivo(repo: string, ruta: string, rama = "main", fresco = false): Promise<string | undefined> {
+  try {
+    const camino = `/repos/${repo}/contents/${ruta}?ref=${rama}`;
+    const r = fresco ? await pedir(camino) : await pedirConCache(camino, 300);
+    return Buffer.from(r.content, "base64").toString("utf-8");
+  } catch (e) {
+    if (e instanceof ErrorGitHub && e.estado === 404) return undefined;
+    throw e;
+  }
+}
+
+const esTexto = (b: Buffer) => !b.includes(0) && Buffer.from(b.toString("utf-8"), "utf-8").equals(b);
+
+/**
+ * Deja `archivos` en una rama nueva de `repo` (a partir de main) y abre una pull request.
+ * `renovar` es una carpeta que se sustituye entera (se borra lo que ya no venga). Devuelve su dirección.
+ */
+export async function abrirPullRequest(
+  repo: string,
+  o: { rama: string; titulo: string; cuerpo: string; archivos: Map<string, Buffer>; renovar?: string; base?: string },
+): Promise<string> {
+  const destino = o.base ?? "main"; // los arreglos del contenido van a la rama del cliente («contenido»)
+  const base = (await pedir(`/repos/${repo}/git/ref/heads/${destino}`)).object.sha as string;
+  const commitBase = await pedir(`/repos/${repo}/git/commits/${base}`);
+  const arbolBase = await pedir(`/repos/${repo}/git/trees/${commitBase.tree.sha}?recursive=1`);
+  const remotos = (arbolBase.tree as any[]).filter((x) => x.type === "blob").map((x) => x.path as string);
+  const arbol = [];
+  for (const e of entradasDelArbol(o.archivos, remotos, o.renovar ?? "\0")) {
+    if (!e.datos) arbol.push({ path: e.path, mode: e.mode, type: e.type, sha: null });
+    else if (esTexto(e.datos)) arbol.push({ path: e.path, mode: e.mode, type: e.type, content: e.datos.toString("utf-8") });
+    else arbol.push({ path: e.path, mode: e.mode, type: e.type, sha: (await enviar(`/repos/${repo}/git/blobs`, "POST", { content: e.datos.toString("base64"), encoding: "base64" })).sha });
+  }
+  const nuevoArbol = await enviar(`/repos/${repo}/git/trees`, "POST", { base_tree: commitBase.tree.sha, tree: arbol });
+  if (nuevoArbol.sha === commitBase.tree.sha) throw new ErrorGitHub(200, "No hay nada que cambiar: la web ya tiene estos archivos");
+  const commit = await enviar(`/repos/${repo}/git/commits`, "POST", { message: o.titulo, tree: nuevoArbol.sha, parents: [base] });
+  try {
+    await enviar(`/repos/${repo}/git/refs`, "POST", { ref: `refs/heads/${o.rama}`, sha: commit.sha });
+  } catch (e) {
+    // la rama ya existía (una propuesta anterior sin aceptar): se pone al día
+    if (!(e instanceof ErrorGitHub && e.estado === 422)) throw e;
+    await enviar(`/repos/${repo}/git/refs/heads/${o.rama}`, "PATCH", { sha: commit.sha, force: true });
+  }
+  memoria.clear();
+  try {
+    return (await enviar(`/repos/${repo}/pulls`, "POST", { title: o.titulo, head: o.rama, base: destino, body: o.cuerpo })).html_url;
+  } catch (e) {
+    if (!(e instanceof ErrorGitHub && e.estado === 422)) throw e;
+    const [dueno] = repo.split("/");
+    const abiertas = await pedir(`/repos/${repo}/pulls?head=${dueno}:${o.rama}&state=open`);
+    if (abiertas[0]) return abiertas[0].html_url;
+    throw e;
+  }
+}
+
+/** Las últimas ejecuciones de un flujo de la web en main (idea 4: ¿se ha publicado?). */
+export async function ejecucionesDe(repo: string, flujo: string): Promise<EjecucionPublicar[]> {
+  const d = await pedirConCache(`/repos/${repo}/actions/workflows/${flujo}/runs?branch=main&per_page=10`, 30);
+  return (d.workflow_runs as any[]).map((r) => ({ creada: r.created_at, status: r.status, conclusion: r.conclusion, url: r.html_url }));
+}
+
+/**
+ * Ronda 6, mejora 1: lo que falla en la vigilancia de todas las webs (flujo «Vigilar» apagado o sin pasar,
+ * token que caduca). Si GitHub no responde, no se inventa nada: lista vacía.
+ */
+export async function problemasDeLaVigilancia(ahora = new Date()): Promise<ProblemaVigilante[]> {
+  const [flujo, vigilancia] = await Promise.all([estadoFlujo(REPO_VIGILANCIA, "vigilar.yml").catch(() => undefined), ultimaVigilancia().catch(() => undefined)]);
+  if (!flujo && !vigilancia && !tokenCaduca) return [];
+  return problemasDelVigilante({ ahora, vigilancia, flujoVigilar: flujo?.estado, caducaToken: tokenCaduca, urlFlujo: flujo?.url });
+}
+
+/** Los nombres de los archivos de la raíz de una rama (ronda 6: ¿la web usa npm o Python?). */
+export async function archivosDeLaRaiz(repo: string, rama = "main"): Promise<string[]> {
+  const l = await pedir(`/repos/${repo}/contents/?ref=${rama}`);
+  return (l as any[]).filter((x) => x.type === "file").map((x) => x.name as string);
+}
+
+/** Ronda 6, mejora 6: las propuestas abiertas de Dependabot (actualizaciones ya probadas o por probar). */
+export async function actualizacionesAbiertas(repo: string): Promise<{ numero: number; titulo: string; url: string; fecha: string }[]> {
+  const prs = await pedirConCache(`/repos/${repo}/pulls?state=open&per_page=50`, 300);
+  return (prs as any[]).filter((p) => p.user?.login === "dependabot[bot]").map((p) => ({ numero: p.number, titulo: p.title, url: p.html_url, fecha: p.created_at }));
+}
+
+/** Para programas fuera de la app (semáforo del móvil, ronda 6): leer y escribir en GitHub con el mismo token. */
+export const pedirGitHub = (ruta: string) => pedir(ruta);
+export const enviarGitHub = (ruta: string, metodo: "POST" | "PATCH", cuerpo: unknown) => enviar(ruta, metodo, cuerpo);

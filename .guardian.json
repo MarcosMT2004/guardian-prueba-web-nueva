@@ -3,6 +3,19 @@
   "construir": "node build.mjs",
   "panel": ".pages.yml",
   "salida": "dist",
-  "paginas": ["index.html"],
-  "limiteArchivoMB": 25
+  "paginas": [
+    "index.html"
+  ],
+  "limiteArchivoMB": 25,
+  "frases": [
+    "Prueba Guardián"
+  ],
+  "delicados": [
+    "lema",
+    "borrar-paginas"
+  ],
+  "marca": {
+    "nombre": "Marcos Marín Tortajada",
+    "color": "#00463c"
+  }
 }

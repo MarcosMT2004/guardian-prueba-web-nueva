@@ -38,6 +38,9 @@ import { dibujarPanel } from "./foto-panel.js";
 import { type Arreglo, buscarCorte, fotoAArreglar, frasesDelArreglo, huellaGit, rehacerFoto, textoRecortado } from "./arreglos.js";
 import { leerFoto } from "./fotos.js";
 import { cambiarDatos } from "../cliente-torpe/mutaciones.js";
+import { frasesPerdidas } from "../vigilar/frases.js";
+import { cambiosDelicados } from "./delicados.js";
+import { avisosDeAccesibilidad, revisarAccesibilidad } from "./accesibilidad.js";
 
 function arg(nombre: string, defecto?: string): string | undefined {
   const i = process.argv.indexOf(`--${nombre}`);
@@ -178,6 +181,9 @@ async function main() {
     // terceros (YouTube, Google Maps, Instagram…) que la web empieza a cargar por lo que pegó el cliente
     avisos.push(...avisosDeTerceros({ antes: htmlDeLaWeb(join(banco.base, cfg.salida)), despues: htmlDespues, cambios: dif.cambios }));
     avisos.push(...avisosDeVisibilidad({ cambios: dif.cambios, textoAntes, textoDespues, datos, hermanas, datosAntes, ahora: new Date() }));
+    // ronda 6, mejora 7: frases que Marcos no quiere que desaparezcan (no frena: puede ser a propósito)
+    for (const f of frasesPerdidas(textoAntes, textoDespues, cfg.frases ?? []))
+      avisos.push({ grave: false, donde: "La web", que: `con este cambio ya no sale «${f}» en ninguna página`, hacer: "Si lo has quitado a propósito, no pasa nada; si no, vuelve a ponerlo en el panel", general: true });
   }
   // si la web tiene archivo de redirecciones, se añaden en la versión nueva (el flujo de GitHub lo sube)
   if (cfg.redirecciones) anadirRedirecciones(despues, cfg.redirecciones, pares);
@@ -192,6 +198,13 @@ async function main() {
       avisos.push(...avisosDeRendimiento(ma, md, `/${paginaVista.replace(/index\.html$/, "")}`));
     } catch (e) {
       console.log(`(no se pudo medir la página: ${(e as Error).message})`);
+    }
+    // ronda 6, mejora 8: accesibilidad (axe-core), solo lo que empeora con el cambio; no frena
+    try {
+      const [aa, ad] = [await revisarAccesibilidad(join(banco.base, cfg.salida), paginaVista), await revisarAccesibilidad(copiaDespues, paginaVista)];
+      avisos.push(...avisosDeAccesibilidad(aa, ad, `/${paginaVista.replace(/index\.html$/, "")}`));
+    } catch (e) {
+      console.log(`(no se pudo revisar la accesibilidad: ${(e as Error).message})`);
     }
   }
   const m = escribirMensaje({ nombreWeb: cfg.nombre, cambios: dif.cambios, entradasNuevas: dif.entradasNuevas, entradasBorradas: dif.entradasBorradas, renombradas: dif.renombradas, fotosNuevas: dif.fotosNuevas, fotosBorradas: dif.fotosBorradas, avisos: sinRarosRepetidos(avisos), problemas, log: r.log });
@@ -247,12 +260,18 @@ async function main() {
       m.texto += `\n🛠️ Hay un arreglo preparado (para Marcos): ${frasesDelArreglo(arreglo).join("; ")}.\n`;
     }
   }
+  // Ronda 6, mejora 5: si no rompe nada pero toca algo delicado (precio, teléfono, borrar una página…), no se
+  // publica: espera el visto bueno de Marcos. «--aprobado» = Marcos ya lo ha visto (botón de la app).
+  const delicados = !m.bloquea && !process.argv.includes("--aprobado") ? cambiosDelicados(dif, cfg.delicados) : [];
+  if (delicados.length)
+    m.texto = [`# ⏸️ ${cfg.nombre}: el cambio está bien, pero espera el visto bueno de Marcos`, "", "Toca algo que Marcos quiere ver antes de publicarlo:", "", ...delicados.map((d) => `- ${d}`), "", "La web sigue como estaba hasta que lo apruebe desde la app del Guardián.", "", m.texto.replace(/^# .*\n+/, "")].join("\n");
   if (informe) writeFileSync(informe, m.texto);
   guardarJson({
     version: 1,
     web: cfg.nombre,
     fecha: new Date().toISOString(),
-    veredicto: m.bloquea ? "frenado" : m.avisos.length ? "publicado-con-avisos" : "publicado",
+    veredicto: m.bloquea ? "frenado" : delicados.length ? "esperando" : m.avisos.length ? "publicado-con-avisos" : "publicado",
+    delicados: delicados.length ? delicados : undefined,
     cambios: dif.cambios.map((c) => ({ campo: c.etiqueta, antes: corto(c.antes), despues: corto(c.despues) })),
     nuevas: dif.entradasNuevas,
     borradas: dif.entradasBorradas,
