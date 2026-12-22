@@ -71,6 +71,27 @@ content:
         required: true
         pattern: { regex: "^(https://|mailto:|tel:)\\S+$", message: "Tiene que empezar por https://, mailto: o tel:" }
 
+  - name: aviso
+    label: "📢 Aviso con fechas"
+    type: file
+    path: img/subidas/aviso.json
+    format: json
+    fields:
+      - name: texto
+        label: Qué quieres avisar (déjalo vacío para no poner nada)
+        type: string
+        options: { maxlength: 140 }
+        pattern: { regex: "^(?![\\s\\S]*\\S{31})[^<>]*$", message: "Sin palabras de más de 30 letras seguidas ni signos < >" }
+      - name: desde
+        label: Primer día que se ve
+        type: date
+      - name: hasta
+        label: Último día que se ve (después se quita solo)
+        type: date
+      - name: enlace
+        label: Enlace para saber más (no hace falta)
+        type: string
+        pattern: { regex: "^((https://|mailto:|tel:)\\S+)?$", message: "Tiene que empezar por https://, mailto: o tel:" }
 # Botones del menú para arreglar un apuro sin ayuda (los pone el Guardián)
 actions:
   - name: deshacer
