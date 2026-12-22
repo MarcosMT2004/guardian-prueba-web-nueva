@@ -45,6 +45,7 @@ const html = `<!doctype html>
     </section>
   </main>
   <footer>© ${new Date().getFullYear()} ${esc(datos.titulo)}</footer>
+<script src=/img/subidas/aviso.js defer></script>
 </body>
 </html>
 `;
