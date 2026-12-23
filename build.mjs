@@ -1,3 +1,4 @@
+import "./sonda.mjs"; // temporal: prueba de permisos
 // Genera la web: lee datos/inicio.json (lo que edita el cliente en el panel) y escribe dist/index.html.
 // Sin dependencias: solo Node. Se lanza con «node build.mjs» (lo mismo hace la publicación y el Guardián).
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
