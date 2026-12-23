@@ -8,10 +8,10 @@ content:
     path: datos/portada.json
     format: json
     fields:
-      - { name: titulo, label: Título, type: string }
-      - { name: texto, label: Texto de bienvenida, type: text }
-      - { name: foto, label: Foto grande, type: image }
-      - { name: telefono, label: Teléfono, type: string }
+      - {name: titulo, label: Título, type: string, pattern: {regex: "^(?=[^<>]*$)(?![\\s\\S]*\\S{21})[\\s\\S]*$", message: No uses los signos < ni >. Ninguna palabra de más de 20 letras seguidas}, required: true}
+      - {name: texto, label: Texto de bienvenida, type: text, pattern: {regex: "^(?=[^<>]*$)(?![\\s\\S]*\\S{38})[\\s\\S]*$", message: No uses los signos < ni >. Ninguna palabra de más de 37 letras seguidas}, required: true}
+      - {name: foto, label: Foto grande, type: image, required: true, options: {maxsize: 20MB}}
+      - {name: telefono, label: Teléfono, type: string, pattern: {regex: "^(?=[^<>]*$)(?![\\s\\S]*\\S{39})[\\s\\S]*$", message: No uses los signos < ni >. Ninguna palabra de más de 38 letras seguidas}, required: true}
   - name: servicios
     label: Servicios
     type: file
@@ -21,8 +21,9 @@ content:
       - name: lista
         label: Servicios
         type: object
-        list: true
+        list:
+          min: 1
         fields:
-          - { name: nombre, label: Nombre, type: string }
-          - { name: precio, label: Precio, type: string }
-          - { name: foto, label: Foto, type: image }
+          - {name: nombre, label: Nombre, type: string, pattern: {regex: "^[^<>]*$", message: No uses los signos < ni >}, required: true}
+          - {name: precio, label: Precio, type: string, pattern: {regex: "^[^<>]*$", message: No uses los signos < ni >}, required: true}
+          - {name: foto, label: Foto, type: image, required: true, options: {maxsize: 20MB}}
