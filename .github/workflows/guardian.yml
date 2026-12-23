@@ -53,6 +53,7 @@ permissions:
   contents: read
 
 env:
+  LIMITE_LETRAS: "1" # prueba: Chrome tiene que ir sin las letras de más
   FLUJO_PUBLICAR: "" # p. ej. publicar.yml
   PIP_PAQUETES: "" # paquetes de Python que necesita la web para generarse, p. ej. pillow
   # Pages CMS guarda cada archivo en un cambio aparte (sube la foto, luego la entrada que la usa…). Se
