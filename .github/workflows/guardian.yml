@@ -58,7 +58,7 @@ env:
   # Pages CMS guarda cada archivo en un cambio aparte (sube la foto, luego la entrada que la usa…). Se
   # esperan unos minutos y solo se revisa el último cambio de la «sesión»: así no se frena ni se avisa al
   # cliente por un paso a medias que el siguiente ya arregla. 0 = revisar cada cambio al momento.
-  ESPERA_MINUTOS: "0"
+  ESPERA_MINUTOS: "3"
   # Si el cambio se publica pero hay algo raro (una foto muy recortada, un texto de relleno…), ¿se le escribe al
   # cliente? «no»: solo recibe correo cuando el cambio se frena.
   AVISOS_AL_CLIENTE: "si"
