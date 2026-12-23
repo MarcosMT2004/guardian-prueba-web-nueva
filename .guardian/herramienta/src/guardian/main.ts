@@ -14,12 +14,12 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { dirname, join, resolve } from "node:path";
 import { leerConfig } from "../cliente-torpe/config.js";
 import { Banco } from "../cliente-torpe/banco.js";
-import { corto, diferencias, textosDelPanel } from "./cambios.js";
+import { corto, diferencias, textosDelPanel, type Diferencias } from "./cambios.js";
 import { Resultado } from "./resultado.js";
 import { comprobacionesRapidas, datosOcultosBorrados } from "./comprobaciones.js";
-import { avisosDeFotos, avisosDeForma, fotosConUbicacion } from "./fotos.js";
+import { avisosDeFotos, avisosDeForma, fotosConUbicacion, leerFoto } from "./fotos.js";
 import { avisosDePersonales } from "./personales.js";
-import { anadirRedirecciones, avisosDeRedirecciones, emparejar, Par } from "./redirecciones.js";
+import { anadirRedirecciones, avisosDeRedirecciones, emparejar, Par, sinLasQueBorro } from "./redirecciones.js";
 import { paginasHtml } from "../cliente-torpe/metamorficas.js";
 import { avisosDelContenido, sinRarosRepetidos } from "../cliente-torpe/contenido.js";
 import { avisosDelComprobador } from "./comprobador.js";
@@ -30,16 +30,21 @@ import { avisosDeDatosRepetidos } from "./datos-repetidos.js";
 import { avisosDeOrtografia } from "./ortografia.js";
 import { avisosDeInvisibles } from "./invisibles.js";
 import { avisosDeBorrados } from "./borrados.js";
+import { avisosDeCodigoALaVista, avisosDeComido } from "./comido.js";
+import { avisosDeMalEscrito } from "./mal-escrito.js";
+import { huellas } from "../cliente-torpe/detector.js";
+import { avisosDeDespistes, avisosDeEnlacesPerdidos, avisosDeEntradas, avisosDeMarcasALaVista, rutasDeLaWeb, type EntradaMirada } from "./despistes.js";
+import { sinRecorteDeAntes } from "./recorte-heredado.js";
 import { avisosDeIdiomas, gemelosDelPanel } from "./idiomas.js";
 import { capturasAntesDespues, elegirPagina } from "./capturas.js";
 import { compararCapturas } from "./comparar.js";
 import { avisosDeRendimiento, medirPagina } from "./rendimiento.js";
 import { avisosDeTerceros, htmlDeLaWeb } from "./terceros.js";
 import { leerDatos } from "../cliente-torpe/datos.js";
+import { htmlDelCorreo } from "./correo.js";
 import { avisosDelDetector, escribirMensaje } from "./mensaje.js";
 import { dibujarPanel } from "./foto-panel.js";
 import { type Arreglo, buscarCorte, fotoAArreglar, frasesDelArreglo, huellaGit, rehacerFoto, textoRecortado } from "./arreglos.js";
-import { leerFoto } from "./fotos.js";
 import { cambiarDatos } from "../cliente-torpe/mutaciones.js";
 import { frasesPerdidas } from "../vigilar/frases.js";
 import { cambiosDelicados } from "./delicados.js";
@@ -48,6 +53,24 @@ import { avisosDeAccesibilidad, revisarAccesibilidad } from "./accesibilidad.js"
 function arg(nombre: string, defecto?: string): string | undefined {
   const i = process.argv.indexOf(`--${nombre}`);
   return i > 0 ? process.argv[i + 1] : defecto;
+}
+
+/** Cada archivo del panel que ha cambiado, con lo que tenía antes y, si es nuevo, con las demás entradas de su colección. */
+function entradasMiradas(dif: Diferencias, antes: string, despues: string): EntradaMirada[] {
+  const tocados = new Set(dif.cambios.map((c) => c.archivo));
+  const nombre = (f: string) => f.split("/").pop()!.replace(/\.\w+$/, "");
+  const renombrada = (f: string) => dif.renombradas.find((r) => r.a === f)?.de;
+  return dif.archivos.filter((f) => tocados.has(f.archivo)).map((f) => {
+    const viejo = renombrada(f.archivo) ?? f.archivo;
+    const hermanas = dif.archivos.filter((h) => h !== f && h.campos === f.campos && dirname(h.archivo) === dirname(f.archivo) && existsSync(join(antes, h.archivo)));
+    return {
+      etiqueta: f.etiqueta,
+      campos: f.campos,
+      datos: leerDatos(join(despues, f.archivo), f.formato),
+      antes: existsSync(join(antes, viejo)) ? leerDatos(join(antes, viejo), f.formato) : undefined,
+      hermanas: hermanas.map((h) => ({ nombre: nombre(h.archivo), datos: leerDatos(join(antes, h.archivo), h.formato) })),
+    };
+  });
 }
 
 async function main() {
@@ -75,7 +98,7 @@ async function main() {
   // si la web trae un comprobador propio y frena el cambio, se explica qué regla suya no se cumple
   avisos.push(...avisosDelComprobador(antes, despues, cfg.construir, dif));
   // datos que el panel no muestra y que Pages CMS ha borrado al guardar (aviso para Marcos, no frena)
-  avisos.push(...datosOcultosBorrados(antes, despues, dif, cfg.panel));
+  avisos.push(...datosOcultosBorrados(antes, despues, dif));
   // fotos subidas: ubicación GPS, HEIC del iPhone, fotos de lado y enormes
   avisos.push(...avisosDeFotos(dif.fotosNuevas, despues));
   // una foto con otra forma que la que sustituye: se recortará o se deformará (ronda 3, idea 5)
@@ -83,14 +106,21 @@ async function main() {
   // datos personales nuevos en los textos (DNI, cuenta, teléfono, correo que no estaban ya en la web)
   const publicado = dif.archivos.map((f) => (existsSync(join(antes, f.archivo)) ? readFileSync(join(antes, f.archivo), "utf-8") : "")).join("\n");
   avisos.push(...avisosDePersonales(dif.cambios, publicado));
+  // despistes que no rompen nada: relleno, notas sin quitar, el saludo de la IA, texto cortado o pegado dos veces
+  const despistes = avisosDeDespistes(dif.cambios, publicado);
+  avisos.push(...despistes);
   // faltas de ortografía en las palabras nuevas (ronda 7, idea 2): leve, con la palabra corregida
-  avisos.push(...avisosDeOrtografia(dif.cambios, publicado));
+  avisos.push(...avisosDeOrtografia(dif.cambios.filter((c) => !despistes.some((d) => d.donde === c.etiqueta)), publicado)); // un «Lorem ipsum» no tiene faltas: sobra entero
   // el aviso con fechas (ronda 8): días al revés, ya pasados o sin fin
   avisos.push(...avisosDelAvisoWeb([...new Set(dif.cambios.map((c) => c.archivo))].filter((a) => a.endsWith("aviso.json")).map((archivo) => ({ archivo, datos: leerDatos(join(despues, archivo), "json") })), new Date()));
   // caracteres invisibles pegados de Word o WhatsApp (el texto no se parte, o el campo sale vacío)
   avisos.push(...avisosDeInvisibles(dif.cambios));
   // textos que pierden más de la mitad, o vídeos, fotos y enlaces que desaparecen (¿borrado sin querer?)
   avisos.push(...avisosDeBorrados(dif.cambios));
+  // correos, enlaces, teléfonos y precios mal escritos (ronda 12)
+  avisos.push(...avisosDeMalEscrito(dif.cambios));
+  // entradas repetidas o con algo en blanco, y listas vaciadas
+  avisos.push(...avisosDeEntradas(entradasMiradas(dif, antes, despues)));
   // un dato (hora, precio, teléfono) cambiado en un idioma que sigue viejo en las otras versiones
   const formatoDe = new Map(dif.archivos.map((a) => [a.archivo, a.formato]));
   // (también si cada idioma es un archivo distinto del panel con los mismos campos: gemelosDelPanel)
@@ -100,6 +130,7 @@ async function main() {
 
   // La versión publicada se genera tal cual: lo que ya fallaba ahí no es culpa de este cambio.
   const banco = new Banco(cfg, antes, resolve("resultados/tmp/guardian"));
+  banco.talCual = true;
   await banco.preparar();
   const baseRota = banco.problemasBase.some((p) => ["no-publica", "frenado", "no-carga"].includes(p.tipo));
   avisos.push(...comprobacionesRapidas({ ...dif, cambios: dif.cambios, fotosBorradas: [] }, despues, banco.base).filter((a) => /entero/.test(a.que)));
@@ -107,6 +138,8 @@ async function main() {
   let pares: Par[] = [];
   let textoDespues = ""; // texto visible de la web con el cambio (para «¿se ve el cambio?»)
   let htmlDespues = new Map<string, string>(); // página → HTML de la web con el cambio
+  let huellasDespues = new Map<string, string>(); // página → huella de su HTML, para saber cuáles cambian
+  let rutasDespues = new Set<string>(); // direcciones que existen en la web con el cambio («carta», «img/foto.jpg»)
   let gpsDespues = -1; // fotos de la web generada que llevan la ubicación (-1: no se ha podido mirar)
   const copiaDespues = resolve("resultados/tmp/guardian-capturas-web"); // HTML de la web con el cambio (para los terceros que entran)
   // se pone el contenido nuevo: archivos de datos y fotos, tal como los dejó el panel
@@ -125,6 +158,8 @@ async function main() {
     textoDespues = [...paginasHtml(join(carpeta, cfg.salida)).values()].join(" ");
     gpsDespues = fotosConUbicacion(join(carpeta, cfg.salida));
     htmlDespues = htmlDeLaWeb(join(carpeta, cfg.salida));
+    rutasDespues = rutasDeLaWeb(join(carpeta, cfg.salida));
+    huellasDespues = huellas(join(carpeta, cfg.salida));
     // copia de la web generada con el cambio, para las capturas (la carpeta de trabajo se repone después)
     if (capturas) {
       rmSync(copiaDespues, { recursive: true, force: true });
@@ -168,7 +203,7 @@ async function main() {
     }
   await banco.cerrar();
   // Si la versión publicada ya no se generaba, no hay con qué comparar: cuenta todo lo de la nueva.
-  const problemas = r.problemas;
+  const problemas = sinRecorteDeAntes(r.problemas, banco.problemasBase, dif.cambios);
   avisos.push(...avisosDelDetector(problemas, r.log, dif.cambios, dif.archivos));
   // Ubicación GPS de una foto subida: si la web generada no tiene más fotos con ubicación que la publicada,
   // es que la web la quita al rehacer las fotos y el aviso sobra (Ampliación 4). En webs que publican las
@@ -181,7 +216,9 @@ async function main() {
   // «¿se ve el cambio?»: solo si la web se ha generado bien (si no, ya hay un aviso más grave)
   if (textoDespues && !problemas.some((p) => ["no-publica", "frenado", "no-carga"].includes(p.tipo))) {
     // En una web sin paso de generar, el texto lo pone el JavaScript al abrirse: hay que mirarlo en el navegador
-    const sinGenerar = !cfg.construir.trim();
+    // (lo mismo si se genera algo, pero el HTML sale idéntico: los datos van en un JSON aparte que lee la página)
+    const base = huellas(join(banco.base, cfg.salida));
+    const sinGenerar = !cfg.construir.trim() || [...htmlDespues.keys()].every((p) => base.get(p) === huellasDespues.get(p));
     const paginas = cfg.paginas ?? ["index.html"];
     const textoAntes = sinGenerar ? await textoPintado(join(antes, cfg.salida), paginas) : [...paginasHtml(join(banco.base, cfg.salida)).values()].join(" ");
     if (sinGenerar) textoDespues = await textoPintado(join(despues, cfg.salida), paginas);
@@ -201,13 +238,22 @@ async function main() {
     // terceros (YouTube, Google Maps, Instagram…) que la web empieza a cargar por lo que pegó el cliente
     avisos.push(...avisosDeTerceros({ antes: [...htmlDeLaWeb(join(banco.base, cfg.salida)).values()], despues: [...htmlDespues.values()], cambios: dif.cambios }));
     avisos.push(...avisosDeVisibilidad({ cambios: dif.cambios, textoAntes, textoDespues, datos, hermanas, datosAntes, ahora: new Date() }));
+    // código pegado a medias que se traga el resto de la página (ronda 11): sustituye al «no aparece en la web» de ese campo
+    const cambiados = new Set(dif.cambios.map((c) => c.etiqueta));
+    const comido = await avisosDeComido({ cambios: dif.cambios, textos: textosDelPanel(despues, dif.archivos).filter((t) => !cambiados.has(t.etiqueta)), antes: htmlDeLaWeb(join(banco.base, cfg.salida)), despues: htmlDespues });
+    for (const a of comido) for (let i = avisos.length - 1; i >= 0; i--) if (avisos[i].donde === a.donde && !avisos[i].grave) avisos.splice(i, 1);
+    avisos.push(...comido);
+    if (!comido.length) avisos.push(...avisosDeCodigoALaVista(dif.cambios, textoDespues));
+    avisos.push(...avisosDeMarcasALaVista(dif.cambios, textoDespues));
+    // enlaces a páginas de la propia web que no existen (solo si la web se genera: si no, no se sabe qué hay)
+    if (!sinGenerar) avisos.push(...avisosDeEnlacesPerdidos(dif.cambios, htmlDespues, (ruta) => rutasDespues.has(ruta), rutasDeLaWeb(join(banco.base, cfg.salida))));
     // ronda 6, mejora 7: frases que Marcos no quiere que desaparezcan (no frena: puede ser a propósito)
     for (const f of frasesPerdidas(textoAntes, textoDespues, cfg.frases ?? []))
       avisos.push({ grave: false, donde: "La web", que: `con este cambio ya no sale «${f}» en ninguna página`, hacer: "Si lo has quitado a propósito, no pasa nada; si no, vuelve a ponerlo en el panel", general: true });
   }
   // si la web tiene archivo de redirecciones, se añaden en la versión nueva (el flujo de GitHub lo sube)
   if (cfg.redirecciones) anadirRedirecciones(despues, cfg.redirecciones, pares);
-  avisos.push(...avisosDeRedirecciones(pares, !!cfg.redirecciones, dif.entradasBorradas.length > 0));
+  avisos.push(...avisosDeRedirecciones(sinLasQueBorro(pares, dif.entradasBorradas.filter((e) => !dif.renombradas.some((r) => r.de === e)).length), !!cfg.redirecciones, dif.entradasBorradas.length > 0));
 
   // la página que se enseña en la vista previa: donde se ve el cambio
   const paginaVista = capturas && existsSync(copiaDespues) ? elegirPagina(paginasHtml(join(banco.base, cfg.salida)), paginasHtml(copiaDespues), dif.cambios) : undefined;
@@ -286,6 +332,13 @@ async function main() {
   if (delicados.length)
     m.texto = [`# ⏸️ ${cfg.nombre}: el cambio está bien, pero espera el visto bueno de Marcos`, "", "Toca algo que Marcos quiere ver antes de publicarlo:", "", ...delicados.map((d) => `- ${d}`), "", "La web sigue como estaba hasta que lo apruebe desde la app del Guardián.", "", m.texto.replace(/^# .*\n+/, "")].join("\n");
   if (informe) writeFileSync(informe, m.texto);
+  // el correo para el cliente (ronda 18): lo mismo, pero solo lo que él tiene que hacer
+  const correo = arg("correo");
+  if (correo && m.avisos.length && !delicados.length) {
+    const repo = process.env.GITHUB_REPOSITORY;
+    const adjuntos = ["panel.png", "comparacion.png"].filter((f) => capturas && existsSync(join(capturas, f)));
+    writeFileSync(correo, htmlDelCorreo({ web: cfg.nombre, avisos: m.avisos, cambios: dif.cambios.map((c) => ({ campo: c.etiqueta, antes: corto(c.antes), despues: corto(c.despues) })), panel: repo && `https://app.pagescms.org/github/${repo}/contenido`, marca: cfg.marca, adjuntos }));
+  }
   guardarJson({
     version: 1,
     web: cfg.nombre,

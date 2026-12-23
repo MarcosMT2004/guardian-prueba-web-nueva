@@ -2,18 +2,18 @@
 // último cambio?) y lo que dejó el Cliente Torpe (informe y reglas).
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { actualizacionesAbiertas, cabezaDeRama, conMemoria, ejecucionesDe, ErrorGitHub, EstadoRepo, estadoFlujo, estadoRepo, historial, leerArchivo, Paso, ramasViejas, token } from "./github.js";
+import { actualizacionesAbiertas, propuestaAbierta, cabezaDeRama, conMemoria, ejecucionesDe, ErrorGitHub, EstadoRepo, estadoFlujo, estadoRepo, historial, leerArchivo, Paso, ramasViejas, token } from "./github.js";
 import { cambioSinRevisar } from "./vigilante.js";
 import { estadoPublicacion, mirarWebPublicada, ultimaFallida, type TipoPublicacion } from "./publicado.js";
 import { avisoDirectos } from "./directos.js";
-import { leerResumen, leerReglas } from "./explicar.js";
+import { leerResumen } from "./explicar.js";
 import type { Web } from "./registro.js";
 import { apuntarTono, haceCuanto, type Tono } from "./vista.js";
 import type { Resumen } from "../cliente-torpe/informe.js";
 import { textoFragilidad } from "../cliente-torpe/fragilidad.js";
 import { ARCHIVO_VERSION, huellaHerramienta, versionAlDia } from "./instalar.js";
 import { leerRegresion } from "./repasar.js";
-import { reglaPuesta } from "./reglas-elegidas.js";
+import { reglaPuesta, reglasMedidas } from "./reglas-elegidas.js";
 import { fraseComparacion } from "../cliente-torpe/regresion.js";
 
 // la huella de la herramienta de este ordenador se calcula una vez por arranque de la app
@@ -36,6 +36,8 @@ export interface EstadoWeb {
   instalar: boolean;
   /** ¿La copia del Guardián de la web es la de este ordenador? (undefined si no tiene Guardián) */
   alDia?: boolean;
+  /** La propuesta de actualización ya hecha y sin aceptar en GitHub: entonces lo que falta es aceptarla. */
+  propuestaGuardian?: string;
   /** Idea 4: cómo fue la publicación tras el último cambio publicado, y si la web en internet responde. */
   publicacion?: { tipo: TipoPublicacion; url?: string; web?: string; responde?: boolean; alDia?: boolean };
   /** Idea 5: cuántas reglas propuestas faltan en el panel de la web (leído de GitHub). */
@@ -83,7 +85,7 @@ export async function estadoWeb(web: Web, conHistorial = true): Promise<EstadoWe
   if (web.resultados) {
     e.resumen = leerResumen(web.resultados);
     if (existsSync(`${web.resultados}-con-reglas`)) e.conReglas = leerResumen(`${web.resultados}-con-reglas`);
-    e.reglas = leerReglas(web.resultados)?.reglas.length ?? 0;
+    e.reglas = reglasMedidas(web).length;
     e.instalar = existsSync(join(web.resultados, "instalar"));
   }
   // las webs ajenas del experimento no tienen Guardián: no hace falta preguntar a GitHub
@@ -101,12 +103,13 @@ export async function estadoWeb(web: Web, conHistorial = true): Promise<EstadoWe
           e.alDia = versionAlDia(e.repo.version ?? undefined, huellaLocal());
         }
       }
+      if (conHistorial && e.alDia === false) e.propuestaGuardian = await propuestaAbierta(web.repo, "guardian-actualizar", huellaLocal()).catch(() => undefined);
       if (conHistorial && e.repo.guardianInstalado) e.publicacion = await publicacion(web, e);
       // ronda 8: ¿ha guardado el panel en «main», saltándose el Guardián?
       if (conHistorial && e.pasos.some((p) => p.directo)) {
         const flujo = await leerArchivo(web.repo, ".github/workflows/guardian.yml").catch(() => undefined);
         const directos = flujo === undefined ? undefined : avisoDirectos(e.pasos, flujo, { repo: web.repo }, new Date());
-        if (directos) (e.pendientesExtra ??= []).push({ ...directos, enlace: directos.enlace || `/web/${web.id}` });
+        if (directos) (e.pendientesExtra ??= []).push({ ...directos, enlace: directos.enlace || `/web/${web.id}#por-hacer` });
         if (directos?.urgencia === 1) e.sinRevisar = directos.que;
       }
       if (conHistorial) e.ramasViejas = await ramasViejas(web.repo).catch(() => undefined);
@@ -122,7 +125,7 @@ export async function estadoWeb(web: Web, conHistorial = true): Promise<EstadoWe
         if (sin) (e.pendientesExtra ??= []).push({ urgencia: 1, que: sin.charAt(0).toUpperCase() + sin.slice(1), hacer: flujo?.estado.startsWith("disabled") ? "Actívalo en GitHub con «Enable workflow»" : "Mira en GitHub si el flujo falla o se han acabado los minutos", enlace: flujo?.url ?? `${e.repo.url}/actions`, fecha: cabeza?.fecha });
       }
       if (conHistorial && web.resultados) {
-        const reglas = leerReglas(web.resultados)?.reglas ?? [];
+        const reglas = reglasMedidas(web);
         const panel = reglas.length ? await leerArchivo(web.repo, ".pages.yml").catch(() => undefined) : undefined;
         if (panel) e.reglasSinPoner = reglas.filter((r) => !reglaPuesta(panel, r)).length;
       }
@@ -134,14 +137,14 @@ export async function estadoWeb(web: Web, conHistorial = true): Promise<EstadoWe
   }
   const pub = e.publicacion;
   if (pub?.tipo === "fallo" || pub?.tipo === "no-empezo")
-    (e.pendientesExtra ??= []).push({ urgencia: 1, que: pub.tipo === "fallo" ? "La última publicación falló: el último cambio no está en internet" : "El último cambio pasó el Guardián, pero no ha empezado ninguna publicación", hacer: "Mira el registro de la publicación en GitHub y vuelve a lanzarla", enlace: pub.url ?? `/web/${web.id}` });
+    (e.pendientesExtra ??= []).push({ urgencia: 1, que: pub.tipo === "fallo" ? "La última publicación falló: el último cambio no está en internet" : "El último cambio pasó el Guardián, pero no ha empezado ninguna publicación", hacer: "Mira el registro de la publicación en GitHub y vuelve a lanzarla", enlace: pub.url ?? `https://github.com/${web.repo}/actions` });
   if (pub?.web && pub.responde === false) (e.pendientesExtra ??= []).push({ urgencia: 1, que: `La web no responde en ${pub.web}`, hacer: "Mira el alojamiento (Cloudflare, GitHub Pages…)", enlace: pub.web });
   // idea 3 (ronda 4): si al repasar un cambio de Marcos la web aguanta menos, va a «Pendiente»
   const reg = leerRegresion(web);
   if (reg?.rotasSinTocar?.length)
-    (e.pendientesExtra ??= []).push({ urgencia: 1, que: "Tu último cambio de código rompe la web sin que el cliente toque nada", hacer: reg.rotasSinTocar[0].arreglo ? `Mira el arreglo: ${reg.rotasSinTocar[0].arreglo}` : "Mira qué se rompe en la ficha de la web", enlace: `/web/${web.id}`, fecha: reg.cuando });
+    (e.pendientesExtra ??= []).push({ urgencia: 1, que: "Tu último cambio de código rompe la web sin que el cliente toque nada", hacer: reg.rotasSinTocar[0].arreglo ? `Mira el arreglo: ${reg.rotasSinTocar[0].arreglo}` : "Mira qué se rompe y arréglalo en el código", enlace: `/web/${web.id}#tus-cambios`, fecha: reg.cuando });
   else if (reg?.nuevos.length)
-    (e.pendientesExtra ??= []).push({ urgencia: 2, que: `Tu último cambio de código la hace más frágil: ${fraseComparacion(reg).replace(/^Desde el cambio, /, "")}`, hacer: "Mira qué campos y ajusta el CSS o el panel", enlace: `/web/${web.id}`, fecha: reg.cuando });
+    (e.pendientesExtra ??= []).push({ urgencia: 2, que: `Tu último cambio de código la hace más frágil: ${fraseComparacion(reg).replace(/^Desde el cambio, /, "")}`, hacer: "Mira qué campos y ajusta el CSS o el panel", enlace: `/web/${web.id}#tus-cambios`, fecha: reg.cuando });
   Object.assign(e, fraseDeLaWeb(e, conHistorial));
   if (conHistorial) apuntarTono(web.id, e.tono); // para el punto del menú lateral
   return e;
@@ -202,7 +205,7 @@ function frase(e: EstadoWeb): Frase {
   }
   // ronda 6, mejora 5: un cambio delicado que espera el visto bueno de Marcos
   if (ultimo?.estado === "esperando") return { frase: "Un cambio espera tu visto bueno", detalle: ultimo.resultado?.delicados?.[0] ?? ultimo.titulo, tono: "acento" };
-  if (e.sinRevisar && e.web.tipo !== "prueba") return { frase: "Se publicaron cambios sin revisar", detalle: `${e.sinRevisar}. Actualiza el Guardián para que también los mire`, tono: "aviso" };
+  if (e.sinRevisar && e.web.tipo !== "prueba") return { frase: "Se publicaron cambios sin revisar", detalle: `${e.sinRevisar}. Actualiza el Guardián para que también los mire`, tono: "mal" };
   // en una web de pruebas no hay cliente que proteger
   if (panelEnMain && e.web.tipo === "prueba") return { frase: "Web de pruebas", detalle: "Su panel guarda sin pasar por el Guardián. No hay ningún cliente detrás", tono: "neutro" };
   if (panelEnMain) return { frase: "Guardián instalado", detalle: "Pero la rama principal es «main»: el panel guarda sin pasar por el Guardián", tono: "aviso" };

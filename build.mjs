@@ -54,5 +54,10 @@ const html = `<!doctype html>
 rmSync("dist", { recursive: true, force: true });
 mkdirSync("dist", { recursive: true });
 writeFileSync("dist/index.html", html);
+writeFileSync("basura-del-generador.txt", "esto no debe llegar al repositorio");
+// temporal (prueba de redirecciones): una segunda página cuya dirección se cambia en los datos
+mkdirSync(`dist/${datos.direccion}`, { recursive: true });
+writeFileSync(`dist/${datos.direccion}/index.html`, html.replace(/<main>[\s\S]*<\/main>/, "<main><h2>Horario de la tienda</h2><p>Abrimos de lunes a viernes de nueve a dos y los sábados hasta la una.</p></main>"));
+if (existsSync("_redirects")) cpSync("_redirects", "dist/_redirects");
 for (const carpeta of ["css", "img"]) cpSync(carpeta, `dist/${carpeta}`, { recursive: true });
 console.log("Web generada en dist/");

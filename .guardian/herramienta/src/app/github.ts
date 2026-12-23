@@ -20,6 +20,8 @@ import { fechaCaducidadToken, problemasDelVigilante, type ProblemaVigilante } fr
 
 // GITHUB_API solo se cambia en las pruebas, para hablar con un GitHub de mentira
 const API = process.env.GITHUB_API ?? "https://api.github.com";
+/** Cuánto se espera a GitHub. Sin límite, una conexión colgada dejaría la pantalla cargando para siempre. */
+const ESPERA = Number(process.env.GITHUB_ESPERA ?? 60_000);
 let tokenGuardado: string | null | undefined;
 
 /** Donde la pantalla «Token de GitHub» guarda el token. No se sube a GitHub (.gitignore). */
@@ -66,6 +68,7 @@ async function pedir(ruta: string, como: "json" | "binario" | "texto" = "json"):
   const r = await fetch(ruta.startsWith("http") ? ruta : API + ruta, {
     headers: { Accept: como === "json" ? "application/vnd.github+json" : "*/*", "User-Agent": "guardian-app", "X-GitHub-Api-Version": "2022-11-28", ...(t ? { Authorization: `Bearer ${t}` } : {}) },
     redirect: "follow",
+    signal: AbortSignal.timeout(ESPERA),
   });
   // ronda 6, mejora 1: GitHub dice en cada respuesta cuándo caduca el token (si caduca)
   const caduca = fechaCaducidadToken(r.headers.get("github-authentication-token-expiration"));
@@ -97,11 +100,16 @@ function cargarMemoria() {
 let guardando: NodeJS.Timeout | undefined;
 function guardarMemoria() {
   clearTimeout(guardando);
-  guardando = setTimeout(() => {
+  guardando = setTimeout(escribirMemoria, 200);
+  guardando.unref();
+}
+function escribirMemoria() {
+  try {
     mkdirSync(join(ARCHIVO_MEMORIA, ".."), { recursive: true });
     writeFileSync(ARCHIVO_MEMORIA, JSON.stringify(Object.fromEntries(memoria)));
-  }, 200);
-  guardando.unref();
+  } catch {
+    /* es solo una copia: con el disco lleno o el archivo bloqueado, la app sigue con lo que tiene en memoria */
+  }
 }
 
 // Lo que falla también se recuerda (solo en memoria): si no, un repositorio que el token no puede ver se
@@ -163,11 +171,13 @@ export function edadDeLoServido(): number {
   return edad;
 }
 
-/** Olvida lo leído de GitHub (en memoria y en el disco) para que la próxima pantalla lo pida de nuevo. */
-function olvidarLoLeido() {
+/**
+ * Olvida lo leído de GitHub (en memoria y en el disco) para que la próxima pantalla lo pida de nuevo. Con un
+ * repositorio, solo lo suyo: si no, después de cada botón había que volver a leer todas las webs.
+ */
+function olvidarLoLeido(repo?: string) {
   cargarMemoria();
-  memoria.clear();
-  fallos.clear();
+  for (const m of [memoria, fallos]) for (const k of [...m.keys()]) if (!repo || k.includes(repo)) m.delete(k);
   guardarMemoria();
 }
 
@@ -176,14 +186,14 @@ export function vaciarCache() {
   fallos.clear();
   fallosRecientes.clear(); // «Actualizar» vuelve a intentar también lo que falló
   masViejo = 0;
-  if (existsSync(ARCHIVO_MEMORIA)) writeFileSync(ARCHIVO_MEMORIA, "{}");
+  escribirMemoria();
 }
 
 /** Guarda el token en este ordenador y comprueba que GitHub lo acepta. Devuelve el usuario o un error. */
 export async function guardarToken(t: string): Promise<{ usuario?: string; error?: string }> {
   t = t.trim();
   if (!/^(github_pat_|ghp_)[A-Za-z0-9_]{20,}$/.test(t)) return { error: "Eso no parece un token de GitHub: empieza por «github_pat_» o «ghp_»." };
-  const r = await fetch(`${API}/user`, { headers: { Authorization: `Bearer ${t}`, "User-Agent": "guardian-app", Accept: "application/vnd.github+json" } }).catch(() => undefined);
+  const r = await fetch(`${API}/user`, { headers: { Authorization: `Bearer ${t}`, "User-Agent": "guardian-app", Accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(ESPERA) }).catch(() => undefined);
   if (!r) return { error: "No se ha podido llegar a GitHub. Mira la conexión a internet." };
   if (r.status === 401) return { error: "GitHub dice que ese token no vale (puede que haya caducado o esté mal copiado)." };
   const usuario = r.ok ? ((await r.json()) as any).login : undefined;
@@ -192,12 +202,6 @@ export async function guardarToken(t: string): Promise<{ usuario?: string; error
   tokenGuardado = t;
   olvidarLoLeido();
   return { usuario };
-}
-
-export function borrarToken() {
-  if (existsSync(ARCHIVO_TOKEN)) writeFileSync(ARCHIVO_TOKEN, "");
-  tokenGuardado = undefined;
-  olvidarLoLeido();
 }
 
 async function existe(ruta: string): Promise<boolean> {
@@ -242,7 +246,7 @@ export interface Paso {
   rama: string;
   titulo: string; // mensaje del commit («Update datos/fotografia.json (via Pages CMS)»)
   autor: string;
-  estado: "en-curso" | "publicado" | "publicado-con-avisos" | "frenado" | "sin-cambios" | "sincronizado" | "agrupado" | "error" | "esperando";
+  estado: "en-curso" | "publicado" | "publicado-con-avisos" | "frenado" | "sin-cambios" | "sincronizado" | "agrupado" | "error" | "esperando" | "sin-revisar";
   resultado?: Resultado;
   /** Por qué no hay aviso: GitHub falló al leerlo (se reintenta) o ya no está (borrado a los 90 días o Guardián antiguo). */
   sinAviso?: "error" | "no-guardado";
@@ -261,8 +265,16 @@ export async function historial(repo: string, cuantas = 25): Promise<Paso[]> {
   return Promise.all((datos.workflow_runs as any[]).map((run) => paso(repo, run)));
 }
 
-const CACHE = "datos/cache";
 const fallosRecientes = new Map<number, number>();
+
+/** Lo guardado de una ejecución. Si el archivo se quedó a medias (un apagón), como si no estuviera: se vuelve a leer. */
+function leerGuardado(archivo: string): any {
+  try {
+    return JSON.parse(readFileSync(archivo, "utf-8"));
+  } catch {
+    return undefined;
+  }
+}
 
 async function paso(repo: string, run: any): Promise<Paso> {
   const base: Paso = {
@@ -282,13 +294,14 @@ async function paso(repo: string, run: any): Promise<Paso> {
       const j = await pedirConCache(`/repos/${repo}/actions/runs/${run.id}/jobs`, 86400).catch(() => undefined); // ya ha terminado: no cambia
       base.directo = { revisado: ((j?.jobs ?? []) as any[]).some((t) => t.name === "revisar" && t.conclusion !== "skipped") };
     }
+    if (base.directo && !base.directo.revisado) return { ...base, estado: "sin-revisar" };
     if (run.conclusion === "success") return { ...base, estado: "sincronizado" };
     return { ...base, estado: "error", error: await errorDe(repo, run).catch(() => undefined) };
   }
 
-  const archivo = join(CACHE, repo.replace("/", "__"), `${run.id}.json`);
-  if (existsSync(archivo)) {
-    const guardado = JSON.parse(readFileSync(archivo, "utf-8"));
+  const archivo = join(CACHE_DIR, repo.replace("/", "__"), `${run.id}.json`);
+  const guardado = leerGuardado(archivo);
+  if (guardado) {
     // los guardados antes del 12-12 sin aviso ni motivo se vuelven a leer (podían ser un fallo de GitHub o un «agrupado»)
     // y los errores sin explicar (antes del 12-12 por la noche)
     const viejo = (!guardado.resultado && !guardado.sinAviso && guardado.estado !== "agrupado") || (guardado.estado === "error" && !guardado.error);
@@ -319,7 +332,7 @@ async function paso(repo: string, run: any): Promise<Paso> {
   const sinAviso: Paso["sinAviso"] = fallo ? "error" : !resultado && !agrupado ? "no-guardado" : undefined;
   const extra = { estado: estadoFinal, resultado, ...(sinAviso ? { sinAviso } : {}), ...(error && !error.frenado ? { error } : {}) };
   if (!fallo) {
-    mkdirSync(join(CACHE, repo.replace("/", "__")), { recursive: true });
+    mkdirSync(join(CACHE_DIR, repo.replace("/", "__")), { recursive: true });
     writeFileSync(archivo, JSON.stringify(extra));
   }
   return { ...base, ...extra };
@@ -371,7 +384,10 @@ export async function arregloDeEjecucion(repo: string, id: number, rama = "conte
   for (const [ruta, datos] of zip) if (ruta.startsWith("arreglo/") && ruta !== "arreglo/arreglo.json") archivos.set(ruta.slice("arreglo/".length), datos);
   const cambiados: string[] = [];
   for (const [ruta, huella] of Object.entries(a.huellas)) {
-    const ahora = await pedir(`/repos/${repo}/contents/${ruta.split("/").map(encodeURIComponent).join("/")}?ref=${rama}`).catch(() => undefined);
+    const ahora = await pedir(`/repos/${repo}/contents/${enDireccion(ruta)}?ref=${rama}`).catch((e) => {
+      if (e instanceof ErrorGitHub && e.estado === 404) return undefined; // el cliente lo ha borrado
+      throw e;
+    });
     if (ahora?.sha !== huella) cambiados.push(ruta);
   }
   return { archivos, frases: frasesDelArreglo(a), cambiados };
@@ -419,7 +435,7 @@ export async function ultimaVigilancia(repo = REPO_VIGILANCIA): Promise<InformeV
  */
 export async function lanzarFlujo(repo: string, flujo: string, rama: string, entradas: Record<string, string> = {}): Promise<void> {
   await enviar(`/repos/${repo}/actions/workflows/${flujo}/dispatches`, "POST", { ref: rama, inputs: entradas });
-  olvidarLoLeido(); // el historial cambia: que se vuelva a leer
+  olvidarLoLeido(repo); // el historial cambia: que se vuelva a leer
 }
 
 async function resultadoDelArtefacto(repo: string, id: number): Promise<Resultado | undefined> {
@@ -449,19 +465,19 @@ async function resultadoDelRegistro(repo: string, id: number): Promise<{ resulta
 export async function ramasViejas(repo: string): Promise<string[]> {
   const dueno = repo.split("/")[0];
   const ramas = ((await pedirConCache(`/repos/${repo}/branches?per_page=100`, 300)) as any[]).map((b) => b.name as string).filter((n) => /^guardian-[\w-]+$/.test(n));
-  const viejas: string[] = [];
-  for (const rama of ramas) {
+  // se pregunta por todas a la vez: una detrás de otra se notaba al esperar
+  const cerrada = await Promise.all(ramas.map(async (rama) => {
     const prs = (await pedirConCache(`/repos/${repo}/pulls?head=${dueno}:${rama}&state=all`, 300)) as any[];
-    if (prs.length && prs.every((p) => p.state === "closed")) viejas.push(rama);
-  }
-  return viejas;
+    return prs.length > 0 && prs.every((p) => p.state === "closed");
+  }));
+  return ramas.filter((_, i) => cerrada[i]);
 }
 
 /** Borra esas ramas (la app nunca toca otras). Devuelve las borradas. */
 export async function borrarRamasViejas(repo: string): Promise<string[]> {
   const viejas = await ramasViejas(repo);
   for (const rama of viejas) await enviar(`/repos/${repo}/git/refs/heads/${rama}`, "DELETE");
-  vaciarCache();
+  olvidarLoLeido(repo);
   return viejas;
 }
 
@@ -473,10 +489,14 @@ async function enviar(ruta: string, metodo: "POST" | "PATCH" | "DELETE", cuerpo?
     method: metodo,
     headers: { Accept: "application/vnd.github+json", "User-Agent": "guardian-app", "X-GitHub-Api-Version": "2022-11-28", Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
     body: cuerpo === undefined ? undefined : JSON.stringify(cuerpo),
+    signal: AbortSignal.timeout(ESPERA),
   });
   if (!r.ok) throw new ErrorGitHub(r.status, `GitHub respondió ${r.status} a ${metodo} ${ruta}: ${(await r.text()).slice(0, 200)}`);
   return r.status === 204 ? {} : r.json();
 }
+
+/** La ruta de un archivo dentro de una dirección: un nombre con «#», «?» o tildes también vale. */
+const enDireccion = (ruta: string) => ruta.split("/").map(encodeURIComponent).join("/");
 
 /**
  * Un archivo de texto de la web (rama main), o undefined si no está. Con `fresco`, sin usar lo guardado:
@@ -484,8 +504,10 @@ async function enviar(ruta: string, metodo: "POST" | "PATCH" | "DELETE", cuerpo?
  */
 export async function leerArchivo(repo: string, ruta: string, rama = "main", fresco = false): Promise<string | undefined> {
   try {
-    const camino = `/repos/${repo}/contents/${ruta}?ref=${rama}`;
+    const camino = `/repos/${repo}/contents/${enDireccion(ruta)}?ref=${rama}`;
     const r = fresco ? await pedir(camino) : await pedirConCache(camino, 300);
+    // de más de 1 MB, GitHub no manda el contenido aquí (llega vacío): se pide aparte
+    if (r.encoding === "none") return (await leerBinario(repo, r.sha)).toString("utf-8");
     return Buffer.from(r.content, "base64").toString("utf-8");
   } catch (e) {
     if (e instanceof ErrorGitHub && e.estado === 404) return undefined;
@@ -501,14 +523,15 @@ const esTexto = (b: Buffer) => !b.includes(0) && Buffer.from(b.toString("utf-8")
  */
 export async function abrirPullRequest(
   repo: string,
-  o: { rama: string; titulo: string; cuerpo: string; archivos: Map<string, Buffer>; renovar?: string; base?: string },
+  o: { rama: string; titulo: string; cuerpo: string; archivos: Map<string, Buffer>; renovar?: string; base?: string; borrar?: string[] },
 ): Promise<string> {
   const destino = o.base ?? "main"; // los arreglos del contenido van a la rama del cliente («contenido»)
   const base = (await pedir(`/repos/${repo}/git/ref/heads/${destino}`)).object.sha as string;
   const commitBase = await pedir(`/repos/${repo}/git/commits/${base}`);
   const arbolBase = await pedir(`/repos/${repo}/git/trees/${commitBase.tree.sha}?recursive=1`);
   const remotos = (arbolBase.tree as any[]).filter((x) => x.type === "blob").map((x) => x.path as string);
-  const arbol = [];
+  // solo se borra lo que sigue estando: GitHub no deja borrar dos veces
+  const arbol: object[] = (o.borrar ?? []).filter((r) => remotos.includes(r)).map((r) => ({ path: r, mode: "100644", type: "blob", sha: null }));
   for (const e of entradasDelArbol(o.archivos, remotos, o.renovar ?? "\0")) {
     if (!e.datos) arbol.push({ path: e.path, mode: e.mode, type: e.type, sha: null });
     else if (esTexto(e.datos)) arbol.push({ path: e.path, mode: e.mode, type: e.type, content: e.datos.toString("utf-8") });
@@ -517,7 +540,7 @@ export async function abrirPullRequest(
   const nuevoArbol = await enviar(`/repos/${repo}/git/trees`, "POST", { base_tree: commitBase.tree.sha, tree: arbol });
   if (nuevoArbol.sha === commitBase.tree.sha) {
     // la web ya lo tiene (p. ej. la PR se aceptó en GitHub): lo guardado de antes ya no vale
-    olvidarLoLeido();
+    olvidarLoLeido(repo);
     throw new ErrorGitHub(200, "No hay nada que cambiar: la web ya tiene estos archivos");
   }
   const commit = await enviar(`/repos/${repo}/git/commits`, "POST", { message: o.titulo, tree: nuevoArbol.sha, parents: [base] });
@@ -528,14 +551,18 @@ export async function abrirPullRequest(
     if (!(e instanceof ErrorGitHub && e.estado === 422)) throw e;
     await enviar(`/repos/${repo}/git/refs/heads/${o.rama}`, "PATCH", { sha: commit.sha, force: true });
   }
-  olvidarLoLeido();
+  olvidarLoLeido(repo);
   try {
     return (await enviar(`/repos/${repo}/pulls`, "POST", { title: o.titulo, head: o.rama, base: destino, body: o.cuerpo })).html_url;
   } catch (e) {
     if (!(e instanceof ErrorGitHub && e.estado === 422)) throw e;
     const [dueno] = repo.split("/");
     const abiertas = await pedir(`/repos/${repo}/pulls?head=${dueno}:${o.rama}&state=open`);
-    if (abiertas[0]) return abiertas[0].html_url;
+    if (abiertas[0]) {
+      // la propuesta de antes ya lleva lo nuevo: que su texto también lo diga
+      await enviar(`/repos/${repo}/pulls/${abiertas[0].number}`, "PATCH", { title: o.titulo, body: o.cuerpo });
+      return abiertas[0].html_url;
+    }
     throw e;
   }
 }
@@ -556,6 +583,17 @@ export async function problemasDeLaVigilancia(ahora = new Date()): Promise<Probl
   return problemasDelVigilante({ ahora, vigilancia, flujoVigilar: flujo?.estado, caducaToken: tokenCaduca, urlFlujo: flujo?.url });
 }
 
+/** Las últimas 100 versiones de una rama, de la más nueva a la más vieja (ronda 9, máquina del tiempo). */
+export async function versionesDe(repo: string, rama = "contenido"): Promise<{ sha: string; fecha: string; titulo: string }[]> {
+  const r = await pedirConCache(`/repos/${repo}/commits?sha=${rama}&per_page=100`, 60);
+  return (r as any[]).map((c) => ({ sha: c.sha, fecha: c.commit.committer.date, titulo: String(c.commit.message).split("\n")[0] }));
+}
+
+/** Un archivo que no es texto (una foto), por su huella. */
+export async function leerBinario(repo: string, sha: string): Promise<Buffer> {
+  return Buffer.from((await pedir(`/repos/${repo}/git/blobs/${sha}`)).content, "base64");
+}
+
 /** Los nombres de los archivos de la raíz de una rama (ronda 6: ¿la web usa npm o Python?). */
 export async function archivosDeLaRaiz(repo: string, rama = "main"): Promise<string[]> {
   const l = await pedir(`/repos/${repo}/contents/?ref=${rama}`);
@@ -566,6 +604,12 @@ export async function archivosDeLaRaiz(repo: string, rama = "main"): Promise<str
 export async function actualizacionesAbiertas(repo: string): Promise<{ numero: number; titulo: string; url: string; fecha: string }[]> {
   const prs = await pedirConCache(`/repos/${repo}/pulls?state=open&per_page=50`, 300);
   return (prs as any[]).filter((p) => p.user?.login === "dependabot[bot]").map((p) => ({ numero: p.number, titulo: p.title, url: p.html_url, fecha: p.created_at }));
+}
+
+/** La propuesta de esa rama que sigue abierta y lleva ya esta versión de la herramienta (la huella va en su texto). */
+export async function propuestaAbierta(repo: string, rama: string, huella: string): Promise<string | undefined> {
+  const prs = (await pedirConCache(`/repos/${repo}/pulls?state=open&per_page=50`, 60)) as any[];
+  return prs.find((p) => p.head?.ref === rama && String(p.body ?? "").includes(huella))?.html_url;
 }
 
 /** Para programas fuera de la app (semáforo del móvil, ronda 6): leer y escribir en GitHub con el mismo token. */

@@ -1,11 +1,9 @@
 // Qué ha cambiado el cliente entre dos versiones de la web (la publicada y la nueva), campo a campo,
 // con los nombres que ve en el panel. Ejemplo: «Pintura › Series (nº 2) › Título: "Mar" → "Marina"».
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import YAML from "yaml";
 import { Formato, formatoDe, leerDatos } from "../cliente-torpe/datos.js";
-import { CampoPanel, leerPanel, Medio, Ruta } from "../cliente-torpe/panel.js";
-import { archivoDelPanel } from "../cliente-torpe/panel.js";
+import { archivoDelPanel, CampoPanel, leerPanel, Medio, Ruta } from "../cliente-torpe/panel.js";
 
 export interface ArchivoDeDatos {
   archivo: string;
@@ -45,6 +43,7 @@ export function archivosDelPanel(carpeta: string, archivoPanel: string): Archivo
     const nombre = entrada.label ?? entrada.name;
     if (entrada.type === "file") {
       const archivo = limpia(entrada.path);
+      if (!existsSync(join(carpeta, archivo))) continue; // el panel nombra un archivo que aún no existe: se crea al guardar
       salida.push({ archivo, formato: formatoDe(archivo, entrada.format), campos: entrada.fields ?? [], etiqueta: nombre });
     } else if (entrada.type === "collection") {
       const dir = join(carpeta, limpia(entrada.path));

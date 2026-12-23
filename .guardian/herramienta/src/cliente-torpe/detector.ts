@@ -28,6 +28,15 @@ export interface Problema {
 
 export const PANTALLAS = { movil: { width: 390, height: 844 }, ordenador: { width: 1366, height: 900 } };
 
+/** Una dirección como se lee («mi%20foto.jpg» → «mi foto.jpg»). Con un «%» suelto (un texto pegado) no se puede: se deja tal cual. */
+function legible(direccion: string): string {
+  try {
+    return decodeURIComponent(direccion);
+  } catch {
+    return direccion;
+  }
+}
+
 // ---------- 1. Generar la web ----------
 export function construir(carpeta: string, orden: string): Promise<{ ok: boolean; salida: string; ms: number }> {
   const t = Date.now();
@@ -101,8 +110,26 @@ export function archivosDemasiadoGrandes(carpeta: string, cfg: ConfigWeb): Probl
 }
 
 // ---------- 3. Enlaces a archivos que no existen (se mira el HTML generado) ----------
+/**
+ * La subcarpeta en la que vive la web («taller» en usuario.github.io/taller/), o "" si está en la raíz. Sus
+ * páginas piden «/taller/estilos.css», pero al generarla el archivo queda en «estilos.css»: sin saberlo, se
+ * miraría la web sin estilos y toda foto nueva parecería rota.
+ */
+export function subcarpetaDe(carpeta: string): string {
+  if (!existsSync(join(carpeta, "index.html"))) return "";
+  const html = readFileSync(join(carpeta, "index.html"), "utf-8");
+  const pide = [...html.matchAll(/\s(?:src|href)=["']?\/([^/"'\s>?#][^"'\s>?#]*\.\w+)/g)].map((m) => m[1]); // archivos pedidos desde la raíz
+  const estan = (rutas: string[]) => rutas.filter((r) => existsSync(join(carpeta, r))).length;
+  for (const sub of new Set(pide.filter((r) => r.includes("/")).map((r) => r.split("/")[0]))) {
+    // vive ahí si, quitándola, aparecen más archivos de los que se encuentran tal cual
+    if (!existsSync(join(carpeta, sub)) && estan(pide.filter((r) => r.startsWith(`${sub}/`)).map((r) => r.slice(sub.length + 1))) > estan(pide)) return sub;
+  }
+  return "";
+}
+
 export function recursosRotos(carpeta: string, paginas: string[]): Problema[] {
   const problemas: Problema[] = [];
+  const sub = subcarpetaDe(carpeta);
   for (const pagina of paginas) {
     const ruta = join(carpeta, pagina);
     if (!existsSync(ruta)) {
@@ -114,17 +141,12 @@ export function recursosRotos(carpeta: string, paginas: string[]): Problema[] {
     for (const m of html.matchAll(/\ssrcset="([^"]+)"/g)) m[1].split(",").forEach((s) => urls.add(s.trim().split(/\s+/)[0]));
     for (const u of urls) {
       if (/^(https?:|mailto:|tel:|data:|#|\/\/|javascript:)/.test(u) || !u) continue;
-      // un enlace con «%» suelto (p. ej. un texto pegado) no se puede decodificar: se mira tal cual
-      let sinQuery = u.split(/[?#]/)[0];
-      try {
-        sinQuery = decodeURIComponent(sinQuery);
-      } catch {
-        /* se queda tal cual */
-      }
+      const sinQuery = legible(u.split(/[?#]/)[0]);
       // «/img/x.jpg» va desde la raíz de la web; «img/x.jpg» o «../x.jpg», desde la carpeta de la página
-      const limpia = sinQuery.startsWith("/") ? sinQuery.slice(1) : posix.normalize(posix.join(posix.dirname(pagina), sinQuery));
+      const desdeLaRaiz = sub && sinQuery.startsWith(`/${sub}/`) ? sinQuery.slice(sub.length + 2) : sub ? sinQuery : sinQuery.slice(1); // con subcarpeta, «/foto.jpg» se sale de la web
+      const limpia = sinQuery.startsWith("/") ? desdeLaRaiz : posix.normalize(posix.join(posix.dirname(pagina), sinQuery));
       if (!limpia || !/\.(jpe?g|png|webp|avif|gif|svg|css|js|woff2?|pdf|mp4)$/i.test(limpia)) continue;
-      if (!existsSync(join(carpeta, limpia)))
+      if (limpia.startsWith("/") || !existsSync(join(carpeta, limpia)))
         problemas.push({ tipo: "recurso-roto", firma: `recurso-roto: ${tipoDePagina(pagina)} enlaza un archivo que no existe`, detalle: `${pagina} → ${limpia}` });
     }
   }
@@ -136,17 +158,15 @@ const TIPOS: Record<string, string> = { ".html": "text/html; charset=utf-8", ".c
 
 /** Servidor local que imita a Cloudflare: /pintura sirve pintura.html. */
 export function servir(carpeta: string): Promise<{ server: Server; url: string }> {
+  const sub = subcarpetaDe(carpeta);
   const server = createServer((req, res) => {
-    let ruta = (req.url ?? "/").split("?")[0];
-    try {
-      ruta = decodeURIComponent(ruta);
-    } catch {
-      /* «%» suelto: se busca tal cual (y no existirá) */
-    }
+    let ruta = legible((req.url ?? "/").split("?")[0]);
+    if (sub && `${ruta}/`.startsWith(`/${sub}/`)) ruta = ruta.slice(sub.length + 1) || "/";
     let p = join(carpeta, ruta);
     if (existsSync(p) && statSync(p).isDirectory()) p = join(p, "index.html");
     if (!existsSync(p) && existsSync(p + ".html")) p += ".html";
-    if (!existsSync(p)) {
+    // «/../secreto.txt»: lo que queda fuera de la carpeta de la web no se entrega
+    if (!existsSync(p) || relative(carpeta, p).startsWith("..")) {
       res.writeHead(404).end();
       return;
     }
@@ -156,17 +176,12 @@ export function servir(carpeta: string): Promise<{ server: Server; url: string }
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${(server.address() as any).port}` })));
 }
 
-
 // Se manda al navegador como texto (tsx añade ayudas al compilar funciones que el navegador no tiene).
 // Muchas webs ponen «overflow-x: clip» en html/body: la barra horizontal no sale, pero lo que se pasa
 // del borde se corta y no se ve. Por eso no basta con mirar el ancho de la página: se busca cualquier
 // texto o foto visible que acabe fuera de la pantalla. Lo que está dentro de un carrusel que se
 // desliza (overflow-x: auto/scroll) no cuenta, porque está fuera a propósito.
 const MEDIR = String.raw`(() => {
-          // Muchas webs ponen «overflow-x: clip» en html/body: la barra horizontal no sale, pero lo que se pasa
-          // del borde se corta y no se ve. Por eso no basta con mirar el ancho de la página: se busca cualquier
-          // texto o foto visible que acabe fuera de la pantalla. Lo que está dentro de un carrusel que se
-          // desliza (overflow-x: auto/scroll) no cuenta, porque está fuera a propósito.
           const ancho = document.documentElement.clientWidth;
           let culpable = "", exceso = 0, trozo = "";
           const visible = (el) => {
@@ -218,11 +233,17 @@ const MEDIR = String.raw`(() => {
           return { sale: !!culpable, culpable, raro, ancho: exceso, trozo, fotos };
         })()`;
 
+/** Páginas abiertas a la vez. Casi todo el tiempo es esperar a que terminen de cargar, así que se espera por varias. */
+const A_LA_VEZ = 4;
+
 export async function mirarEnNavegador(browser: Browser, url: string, paginas: string[]): Promise<Problema[]> {
-  const problemas: Problema[] = [];
+  const todos: Problema[] = [];
   for (const [nombrePantalla, viewport] of Object.entries(PANTALLAS)) {
     const ctx = await browser.newContext({ viewport, reducedMotion: "reduce" });
-    for (const pagina of paginas) {
+    const porPagina: Problema[][] = paginas.map(() => []); // cada página con los suyos, para que el orden no dependa de cuál acabe antes
+    let siguiente = 0;
+    const mirarUna = async (i: number) => {
+      const pagina = paginas[i], problemas = porPagina[i];
       const page = await ctx.newPage();
       page.on("pageerror", (e) => problemas.push({ tipo: "error-js", firma: `error-js: ${tipoDePagina(pagina)}: ${e.message.split("\n")[0].slice(0, 90)}`, detalle: e.message.slice(0, 300) }));
       // lo que la página pide al abrirse (fotos o datos que pone el JavaScript, como en Tierra Llana) y no existe:
@@ -230,7 +251,7 @@ export async function mirarEnNavegador(browser: Browser, url: string, paginas: s
       page.on("response", (res) => {
         const tipo = res.request().resourceType();
         if (res.status() === 404 && res.url().startsWith(url) && ["image", "media", "script", "stylesheet", "font", "fetch", "xhr"].includes(tipo)) {
-          const ruta = decodeURIComponent(res.url().slice(url.length + 1).split("?")[0]);
+          const ruta = legible(res.url().slice(url.length + 1).split("?")[0]);
           problemas.push({ tipo: "recurso-roto", firma: `recurso-roto: ${tipoDePagina(pagina)} enlaza un archivo que no existe`, detalle: `${pagina} → ${ruta}` });
         }
       });
@@ -255,10 +276,14 @@ export async function mirarEnNavegador(browser: Browser, url: string, paginas: s
         problemas.push({ tipo: "no-carga", firma: `no-carga: ${tipoDePagina(pagina)}`, detalle: String(e.message).slice(0, 200) });
       }
       await page.close();
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(A_LA_VEZ, paginas.length) }, async () => {
+      while (siguiente < paginas.length) await mirarUna(siguiente++);
+    }));
     await ctx.close();
+    todos.push(...porPagina.flat());
   }
-  return problemas;
+  return todos;
 }
 
 /** Quita repetidos (el mismo fallo en móvil y ordenador cuenta como dos firmas distintas a propósito). */
@@ -303,5 +328,7 @@ export function paginasQueMirar(cfg: { construir: string; paginas?: string[]; ma
   if (!cfg.construir.trim()) return (cfg.paginas ?? ["index.html"]).slice(0, max);
   const cambiadas = [...ahora].filter(([p, h]) => base.get(p) !== h).map(([p]) => p);
   const prioridad = (p: string) => (cfg.paginas?.includes(p) ? 0 : 1);
+  // se genera, pero ningún HTML cambia: los datos los lee la página al abrirse (o el cambio no se ve en ningún sitio)
+  if (!cambiadas.length) return (cfg.paginas ?? ["index.html"]).slice(0, max);
   return cambiadas.sort((a, b) => prioridad(a) - prioridad(b) || a.localeCompare(b)).slice(0, max);
 }

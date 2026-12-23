@@ -65,6 +65,10 @@ content:
         label: Texto de contacto
         type: string
         options: { maxlength: 120 }
+      - name: direccion
+        label: Dirección de la página de horario
+        type: string
+        required: true
       - name: enlace_contacto
         label: Enlace del botón de contacto (https://…, mailto:… o tel:…)
         type: string
