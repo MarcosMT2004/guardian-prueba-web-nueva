@@ -20,7 +20,6 @@ export interface Cambio {
   def?: CampoPanel;
   antes: any;
   despues: any;
-  quitado?: boolean; // era de un elemento de una lista que se ha quitado entero
 }
 
 export interface Diferencias {
@@ -90,7 +89,7 @@ function comparar(a: any, b: any, defs: CampoPanel[] | undefined, def: CampoPane
       return;
     }
     for (let i = 0; i < Math.max(xa.length, xb.length); i++)
-      comparar(xa[i], xb[i], campos, undefined, [...ruta, i], `${etiqueta} (nº ${i + 1})`, i >= xb.length ? { ...base, quitado: true } : base, salida);
+      comparar(xa[i], xb[i], campos, undefined, [...ruta, i], `${etiqueta} (nº ${i + 1})`, base, salida);
     return;
   }
   // bloque con campos dentro

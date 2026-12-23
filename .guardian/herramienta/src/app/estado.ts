@@ -2,7 +2,7 @@
 // último cambio?) y lo que dejó el Cliente Torpe (informe y reglas).
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { actualizacionesAbiertas, propuestaAbierta, cabezaDeRama, conMemoria, correoAlCliente, ejecucionesDe, ErrorGitHub, EstadoRepo, estadoCorreo, estadoFlujo, estadoRepo, historial, leerArchivo, Paso, ramasViejas, token } from "./github.js";
+import { actualizacionesAbiertas, propuestaAbierta, cabezaDeRama, conMemoria, ejecucionesDe, ErrorGitHub, EstadoRepo, estadoFlujo, estadoRepo, historial, leerArchivo, Paso, ramasViejas, token } from "./github.js";
 import { cambioSinRevisar } from "./vigilante.js";
 import { estadoPublicacion, mirarWebPublicada, ultimaFallida, type TipoPublicacion } from "./publicado.js";
 import { avisoDirectos } from "./directos.js";
@@ -46,8 +46,6 @@ export interface EstadoWeb {
   ramasViejas?: string[];
   /** Ronda 8: el panel publicó cambios sin pasar por el Guardián y la web aún no tiene la versión que los revisa. */
   sinRevisar?: string;
-  /** ¿Le llegó al cliente el último correo que tenía que salir? (undefined: aún no ha hecho falta ninguno o no se sabe) */
-  correo?: Awaited<ReturnType<typeof estadoCorreo>>;
   /** Pendientes que añaden otras comprobaciones (publicación fallida, más frágil…), para la bandeja. */
   pendientesExtra?: Omit<import("./bandeja.js").Pendiente, "web">[];
   frase: string;
@@ -57,12 +55,6 @@ export interface EstadoWeb {
 
 /** Los cambios del cliente (rama contenido) que el Guardián ya terminó de revisar. */
 export const cambiosDelCliente = (pasos: Paso[]) => pasos.filter((p) => p.rama === "contenido" && !["en-curso", "sin-cambios", "agrupado"].includes(p.estado));
-
-/** El cliente ha guardado algo más y se está revisando: el visto bueno al cambio de antes ya no publicaría nada. */
-export const revisandoOtro = (pasos: Paso[]) => pasos.find((p) => p.rama === "contenido")?.estado === "en-curso";
-
-/** Cuántas veces se ha guardado algo desde el panel. Lo que sube Marcos a «contenido» no demuestra que el panel funcione. */
-export const guardadosEnElPanel = (pasos: Paso[]) => cambiosDelCliente(pasos).filter((p) => p.titulo.endsWith("(via Pages CMS)")).length;
 
 /**
  * Lo que la app mira sola cada minuto (mejora 7): cuántos cambios frenados hay sin arreglar y una «firma»
@@ -101,7 +93,6 @@ export async function estadoWeb(web: Web, conHistorial = true): Promise<EstadoWe
     try {
       e.repo = await estadoRepo(web.repo);
       if (conHistorial && e.repo.guardianInstalado) e.pasos = await historial(web.repo);
-      e.correo = await correoAlCliente(e.pasos, (id) => estadoCorreo(web.repo!, id)).catch(() => undefined);
       if (e.repo.guardianInstalado) e.alDia = versionAlDia(e.repo.version ?? undefined, huellaLocal());
       // antes de decir «sin actualizar», se mira GitHub de verdad: la PR puede haberse aceptado hace un momento
       if (e.alDia === false) {
@@ -201,7 +192,7 @@ function frase(e: EstadoWeb): Frase {
   if (!e.repo && e.web.tipo === "ajena") return { frase: "Solo para pruebas", detalle: torpe, tono: "neutro" };
   if (e.sinPermiso) return { frase: "Sin conectar", detalle: "Falta darle permiso a la app en GitHub para ver aquí los cambios. A la web no le pasa nada por esto", tono: "neutro" };
   if (!e.repo) return { frase: e.errorGitHub ? "No se pudo leer GitHub" : "Sin repositorio", detalle: e.errorGitHub ? `${torpe}. ${e.errorGitHub}` : torpe, tono: "neutro" };
-  if (!e.repo.guardianInstalado) return { frase: "Sin Guardián", detalle: e.resumen && e.reglas && e.reglasSinPoner === 0 ? `Su panel ya tiene las reglas. Sin ellas, el cliente podía romperla de ${e.resumen.rompenRealistas} formas` : torpe, tono: "neutro" };
+  if (!e.repo.guardianInstalado) return { frase: "Sin Guardián", detalle: torpe, tono: "neutro" };
   if (!e.repo.ramaContenido) return { frase: "Guardián a medias", detalle: "Falta la rama «contenido», donde guarda el cliente", tono: "aviso" };
   const cambios = cambiosDelCliente(e.pasos);
   const ultimo = cambios[0];

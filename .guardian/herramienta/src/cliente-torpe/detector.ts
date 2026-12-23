@@ -16,7 +16,7 @@ import { extname, join, posix, relative } from "node:path";
 import { Browser } from "playwright";
 import { ConfigWeb } from "./config.js";
 import { FotoMedida, fotosRecortadas } from "./recorte.js";
-import { localizar } from "./localizar.js";
+import { LOCALIZAR } from "./localizar.js";
 
 export interface Problema {
   tipo: string;
@@ -183,9 +183,7 @@ export function servir(carpeta: string): Promise<{ server: Server; url: string }
 // desliza (overflow-x: auto/scroll) no cuenta, porque está fuera a propósito.
 const MEDIR = String.raw`(() => {
           const ancho = document.documentElement.clientWidth;
-          // todos los que se salen, uno por tipo («p.gris», «img.deco»): con solo el primero, un adorno que ya se
-          // salía tapaba al texto que acaba de escribir el cliente (prueba con usuarios, 23-12)
-          const fuera = [];
+          let culpable = "", exceso = 0, trozo = "";
           const visible = (el) => {
             const st = getComputedStyle(el);
             return st.visibility !== "hidden" && st.display !== "none" && Number(st.opacity) > 0;
@@ -195,9 +193,8 @@ const MEDIR = String.raw`(() => {
             if (!conTexto && el.tagName !== "IMG") continue;
             const caja = el.getBoundingClientRect();
             // el texto puede salirse de su caja (una caja de bloque mide lo que la pantalla aunque el texto
-            // siga de largo, con nowrap o una palabra sin espacios): se mide el propio texto, no la caja. Y al revés:
-            // un texto largo ensancha la columna y las cajas de al lado se salen, pero su texto se lee entero
-            let b = conTexto ? { left: caja.left, right: 0, width: caja.width, height: caja.height } : caja;
+            // siga de largo, con nowrap o una palabra sin espacios): se mide el propio texto, no la caja
+            let b = caja;
             if (conTexto) {
               const r = document.createRange();
               for (const n of el.childNodes) {
@@ -216,29 +213,24 @@ const MEDIR = String.raw`(() => {
               if (!visible(anc)) oculto = true;
             }
             // texto cortado a propósito dentro de su caja («…», overflow: hidden): no se sale de la pantalla
-            // (no cuentan html, body ni una sección tan ancha como la pantalla: si cortan ellos, es justo el desborde que
-            // se busca)
-            if (b.right > caja.right + 1) for (let a = el; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
+            // (html y body no cuentan: si cortan ellos, es justo el desborde que se busca)
+            if (b !== caja) for (let a = el; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
               const st = getComputedStyle(a);
-              const c = a.getBoundingClientRect();
-              if (["hidden", "clip"].includes(st.overflowX) && c.right <= ancho + 1 && (a === el || c.width < ancho * 0.95)) { oculto = true; break; }
+              if (["hidden", "clip"].includes(st.overflowX) && a.getBoundingClientRect().right <= ancho + 1) { oculto = true; break; }
             }
             if (dentroDeCarrusel || oculto) continue;
-            const culpable = el.tagName.toLowerCase() + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/)[0] : "");
-            const exceso = Math.round(b.right - ancho);
-            const ya = fuera.findIndex((x) => x.culpable === culpable), n = ya < 0 ? fuera.length : ya;
-            if (ya >= 0 && fuera[ya].exceso >= exceso) continue; // de cada tipo, el que más se sale
-            document.querySelector('[data-torpe-culpable="' + n + '"]')?.removeAttribute("data-torpe-culpable");
-            el.setAttribute("data-torpe-culpable", n); // para localizar.ts
-            const trozo = el.tagName === "IMG" ? "foto " + (el.getAttribute("src") || "") : (el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 80);
-            fuera[n] = { culpable, trozo, exceso };
+            el.setAttribute("data-torpe-culpable", ""); // para localizar.ts
+            culpable = el.tagName.toLowerCase() + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/)[0] : "");
+            exceso = Math.round(b.right - ancho);
+            trozo = el.tagName === "IMG" ? "foto " + (el.getAttribute("src") || "") : (el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 80);
+            break;
           }
           const texto = document.body.innerText;
           const raro = (texto.match(/\b(None|undefined|NaN)\b|\[object Object\]|(?<![\w-])null(?![\w-])/) ?? [])[0] ?? "";
           // fotos visibles ya cargadas: tamaño real, tamaño de la caja y cómo se ajustan (lo cuenta recorte.ts)
           const fotos = Array.from(document.images).filter((i) => i.complete && i.naturalWidth && i.offsetWidth && visible(i))
             .map((i) => ({ src: i.getAttribute("src") || "", nw: i.naturalWidth, nh: i.naturalHeight, w: i.offsetWidth, h: i.offsetHeight, ajuste: getComputedStyle(i).objectFit }));
-          return { fuera, raro, fotos };
+          return { sale: !!culpable, culpable, raro, ancho: exceso, trozo, fotos };
         })()`;
 
 /** Páginas abiertas a la vez. Casi todo el tiempo es esperar a que terminen de cargar, así que se espera por varias. */
@@ -253,8 +245,7 @@ export async function mirarEnNavegador(browser: Browser, url: string, paginas: s
     const mirarUna = async (i: number) => {
       const pagina = paginas[i], problemas = porPagina[i];
       const page = await ctx.newPage();
-      page.on("pageerror", (e) => problemas.push({ tipo: "error-js", // sin «http://127.0.0.1:43403»: el puerto cambia en cada prueba y el mismo error parecería otro
-        firma: `error-js: ${tipoDePagina(pagina)}: ${e.message.split("\n")[0].replaceAll(url, "").slice(0, 90)}`, detalle: e.message.slice(0, 300) }));
+      page.on("pageerror", (e) => problemas.push({ tipo: "error-js", firma: `error-js: ${tipoDePagina(pagina)}: ${e.message.split("\n")[0].slice(0, 90)}`, detalle: e.message.slice(0, 300) }));
       // lo que la página pide al abrirse (fotos o datos que pone el JavaScript, como en Tierra Llana) y no existe:
       // en las webs que se generan esto ya lo ve recursosRotos() en el HTML; aquí sale aunque no esté en el HTML
       page.on("response", (res) => {
@@ -273,12 +264,12 @@ export async function mirarEnNavegador(browser: Browser, url: string, paginas: s
         await page.waitForTimeout(400);
         // las fotos que cargan tarde («lazy», solo al bajar) se piden ya, para ver si existen
         if (await page.evaluate(`(() => { const l = [...document.querySelectorAll('img[loading="lazy"]')]; l.forEach((i) => (i.loading = "eager")); return l.length; })()`)) await page.waitForTimeout(400);
-        const r = (await page.evaluate(MEDIR)) as { fuera: { culpable: string; exceso: number; trozo: string }[]; raro: string; fotos: FotoMedida[] };
+        const r = (await page.evaluate(MEDIR)) as { sale: boolean; culpable: string; raro: string; ancho: number; trozo: string; fotos: FotoMedida[] };
         for (const f of fotosRecortadas(r.fotos))
           problemas.push({ tipo: "foto-recortada", firma: `foto-recortada: ${tipoDePagina(pagina)} en ${nombrePantalla} (${f.src})`, detalle: `${f.src} · se corta el ${f.oculto} % de la foto · ${pagina}` });
-        for (const [i, f] of r.fuera.entries()) {
-          const arreglo = String(await page.evaluate(localizar(i)).catch(() => "")) || undefined;
-          problemas.push({ tipo: "se-sale", firma: `se-sale: ${tipoDePagina(pagina)} en ${nombrePantalla} (${f.culpable})`, detalle: `${f.exceso}px fuera de la pantalla · ${pagina} · «${f.trozo}»`, arreglo });
+        if (r.sale) {
+          const arreglo = String(await page.evaluate(LOCALIZAR).catch(() => "")) || undefined;
+          problemas.push({ tipo: "se-sale", firma: `se-sale: ${tipoDePagina(pagina)} en ${nombrePantalla} (${r.culpable || "?"})`, detalle: `${r.ancho}px fuera de la pantalla · ${pagina} · «${r.trozo}»`, arreglo });
         }
         if (r.raro) problemas.push({ tipo: "texto-tecnico", firma: `texto-tecnico: «${r.raro}» en ${tipoDePagina(pagina)}`, detalle: r.raro });
       } catch (e: any) {
@@ -295,20 +286,6 @@ export async function mirarEnNavegador(browser: Browser, url: string, paginas: s
   return todos;
 }
 
-/**
- * Un texto largo puede sacar de la pantalla varias cosas de la misma página: se cuenta una vez. Se nombra la que lleva
- * lo que ha escrito el cliente («suyos»), si está: con el texto de otro no sabría qué tiene que acortar.
- */
-export function unaVezPorPantalla(ps: Problema[], suyos: string[] = []): Problema[] {
-  const sitio = (p: Problema) => p.firma.replace(/ \([^()]*\)$/, ""); // «se-sale: index.html en movil (p.gris)», sin el elemento
-  const esSuyo = (p: Problema) => suyos.some((t) => t.length >= 6 && p.detalle.includes(t));
-  return ps.filter((p) => {
-    if (p.tipo !== "se-sale") return true;
-    const delSitio = ps.filter((q) => q.tipo === "se-sale" && sitio(q) === sitio(p));
-    return p === (delSitio.find(esSuyo) ?? delSitio[0]);
-  });
-}
-
 /** Quita repetidos (el mismo fallo en móvil y ordenador cuenta como dos firmas distintas a propósito). */
 export function unicos(ps: Problema[]): Problema[] {
   const vistos = new Map<string, Problema>();
@@ -318,12 +295,11 @@ export function unicos(ps: Problema[]): Problema[] {
 
 /**
  * Para agrupar fallos, una noticia o un proyecto concreto cuentan como «su tipo de página»:
- * noticias/feria-de-productos/index.html y noticias/feria.html → noticias/*. Así el mismo fallo en dos noticias
- * es uno solo. «carta/index.html» es una página suelta y se queda con su nombre.
+ * noticias/feria-de-productos/index.html → noticias/*. Así el mismo fallo en dos noticias es uno solo.
  */
 export function tipoDePagina(pagina: string): string {
   const partes = pagina.split("/");
-  return partes.length >= 3 || (partes.length === 2 && partes[1] !== "index.html") ? `${partes[0]}/*` : pagina;
+  return partes.length >= 3 ? `${partes[0]}/*` : pagina;
 }
 
 /** Huella de cada página HTML generada, para saber cuáles cambian con cada prueba. */

@@ -1,7 +1,0 @@
-{
-  "lista": [
-    { "nombre": "Cambio de aceite", "precio": "59 €", "foto": "fotos/aceite.jpg" },
-    { "nombre": "Frenos", "precio": "desde 90 €", "foto": "fotos/frenos.jpg" },
-    { "nombre": "Neumáticos", "precio": "desde 45 €", "foto": "fotos/ruedas.jpg" }
-  ]
-}

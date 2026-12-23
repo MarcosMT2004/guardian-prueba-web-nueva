@@ -1,33 +1,97 @@
+# Panel de edición (Pages CMS: app.pagescms.org). Solo lo que aparece aquí se puede editar desde el panel.
+# Sale ya con los límites que evitan los fallos más comunes (los encontró el Cliente Torpe en otras webs):
+# campos obligatorios, textos con tope, palabras sin espacios con tope, nada de código pegado y listas con
+# un máximo. Si cambias el diseño, el Guardián al revés (flujo «Revisar mi cambio») te dirá si alguno se
+# queda corto.
 media:
-  input: fotos
-  output: fotos
+  input: img/subidas
+  output: /img/subidas
+  extensions: [jpg, jpeg, png, webp]
+  rename: safe
+
+settings:
+  content:
+    merge: true # conserva los datos que el panel no describe (si no, Pages CMS los borra al guardar)
+
 content:
-  - name: portada
+  - name: inicio
     label: Portada
     type: file
-    path: datos/portada.json
+    path: datos/inicio.json
     format: json
     fields:
-      - {name: titulo, label: Título, type: string, pattern: {regex: "^(?=[^<>]*$)(?![\\s\\S]*\\S{21})[\\s\\S]*$", message: No uses los signos < ni >. Ninguna palabra de más de 20 letras seguidas}, required: true}
-      - {name: texto, label: Texto de bienvenida, type: text, pattern: {regex: "^(?=[^<>]*$)(?![\\s\\S]*\\S{38})[\\s\\S]*$", message: No uses los signos < ni >. Ninguna palabra de más de 37 letras seguidas}, required: true}
-      - {name: foto, label: Foto grande, type: image, required: true, options: {maxsize: 20MB}}
-      - {name: telefono, label: Teléfono, type: string, pattern: {regex: "^(?=[^<>]*$)(?![\\s\\S]*\\S{39})[\\s\\S]*$", message: No uses los signos < ni >. Ninguna palabra de más de 38 letras seguidas}, required: true}
-  - name: servicios
-    label: Servicios
-    type: file
-    path: datos/servicios.json
-    format: json
-    fields:
-      - name: lista
+      - name: titulo
+        label: Nombre de la web (sale arriba, en grande)
+        type: string
+        required: true
+        options: { maxlength: 40 }
+        pattern: { regex: "^(?![\\s\\S]*\\S{21})[^<>]*$", message: "Sin palabras de más de 20 letras seguidas ni signos < >" }
+      - name: lema
+        label: Frase de debajo del nombre
+        type: string
+        options: { maxlength: 90 }
+        pattern: { regex: "^(?![\\s\\S]*\\S{31})[^<>]*$", message: "Sin palabras de más de 30 letras seguidas ni signos < >" }
+      - name: presentacion
+        label: Presentación
+        type: text
+        required: true
+        options: { maxlength: 600 }
+        pattern: { regex: "^[^<>]*$", message: "Sin signos < >" }
+      - name: foto
+        label: Foto de portada
+        type: image
+        required: true
+      - name: foto_alt
+        label: Qué se ve en la foto (ayuda a Google y a personas ciegas)
+        type: string
+        options: { maxlength: 120 }
+      - name: servicios
         label: Servicios
         type: object
-        list:
-          min: 1
+        list: { min: 1, max: 6 }
         fields:
-          - {name: nombre, label: Nombre, type: string, pattern: {regex: "^[^<>]*$", message: No uses los signos < ni >}, required: true}
-          - {name: precio, label: Precio, type: string, pattern: {regex: "^[^<>]*$", message: No uses los signos < ni >}, required: true}
-          - {name: foto, label: Foto, type: image, required: true, options: {maxsize: 20MB}}
+          - name: nombre
+            label: Nombre del servicio
+            type: string
+            required: true
+            options: { maxlength: 40 }
+            pattern: { regex: "^(?![\\s\\S]*\\S{21})[^<>]*$", message: "Sin palabras de más de 20 letras seguidas ni signos < >" }
+          - name: descripcion
+            label: Descripción
+            type: text
+            options: { maxlength: 200 }
+            pattern: { regex: "^[^<>]*$", message: "Sin signos < >" }
+      - name: contacto
+        label: Texto de contacto
+        type: string
+        options: { maxlength: 120 }
+      - name: enlace_contacto
+        label: Enlace del botón de contacto (https://…, mailto:… o tel:…)
+        type: string
+        required: true
+        pattern: { regex: "^(https://|mailto:|tel:)\\S+$", message: "Tiene que empezar por https://, mailto: o tel:" }
 
+  - name: aviso
+    label: "📢 Aviso con fechas"
+    type: file
+    path: img/subidas/aviso.json
+    format: json
+    fields:
+      - name: texto
+        label: Qué quieres avisar (déjalo vacío para no poner nada)
+        type: string
+        options: { maxlength: 140 }
+        pattern: { regex: "^(?![\\s\\S]*\\S{31})[^<>]*$", message: "Sin palabras de más de 30 letras seguidas ni signos < >" }
+      - name: desde
+        label: Primer día que se ve
+        type: date
+      - name: hasta
+        label: Último día que se ve (después se quita solo)
+        type: date
+      - name: enlace
+        label: Enlace para saber más (no hace falta)
+        type: string
+        pattern: { regex: "^((https://|mailto:|tel:)\\S+)?$", message: "Tiene que empezar por https://, mailto: o tel:" }
 # Botones del menú para arreglar un apuro sin ayuda (los pone el Guardián)
 actions:
   - name: deshacer

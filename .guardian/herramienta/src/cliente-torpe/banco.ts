@@ -8,7 +8,7 @@ import { chromium, Browser } from "playwright";
 import { ConfigWeb } from "./config.js";
 import { leerPanel, Panel } from "./panel.js";
 import { escribirDatos, leerDatos } from "./datos.js";
-import { archivosDemasiadoGrandes, construir, firmaDeError, huellas, mirarEnNavegador, paginasQueMirar, Problema, recursosRotos, servir, tipoDePagina, unaVezPorPantalla, unicos } from "./detector.js";
+import { archivosDemasiadoGrandes, construir, firmaDeError, huellas, mirarEnNavegador, paginasQueMirar, Problema, recursosRotos, servir, tipoDePagina, unicos } from "./detector.js";
 
 export interface Revision {
   problemas: Problema[];
@@ -36,7 +36,6 @@ export class Banco {
   private originales = new Map<string, string>();
   private huellaBase = new Map<string, string>();
   private yaRotas = new Set<string>();
-  private miradas = new Set<string>(); // páginas de la versión publicada que ya se han abierto
   private trabajos: Trabajo[] = [];
   private cola: ((t: Trabajo) => void)[] = [];
 
@@ -72,7 +71,6 @@ export class Banco {
       const paginas = [...(cfg.paginas ?? []), ...todas.filter((p) => !cfg.paginas?.includes(p))].slice(0, 40);
       this.problemasBase = unicos([...recursosRotos(join(this.base, cfg.salida), paginas), ...(await mirarEnNavegador(this.browser, s.url, paginas))]);
       s.server.close();
-      this.miradas = new Set(paginas);
     }
     this.yaRotas = new Set(this.problemasBase.map((p) => this.clave(p)));
   }
@@ -127,8 +125,8 @@ export class Banco {
       const r = await this.revisar(t.carpeta, t.url);
       despues?.(t.carpeta); // para mirar la web generada antes de que la copia se use para otra cosa
       if (todos) return r;
-      await this.mirarBase(r);
-      return { ...r, problemas: this.unaVez(r.problemas.filter((p) => !this.yaRotas.has(this.clave(p)))) };
+      if (this.talCual) await this.mirarBase(r);
+      return { ...r, problemas: r.problemas.filter((p) => !this.yaRotas.has(this.clave(p))) };
     } finally {
       this.soltar(t);
     }
@@ -142,11 +140,6 @@ export class Banco {
     return this.talCual && p.tipo === "recurso-roto" ? `${p.firma} ${p.detalle.split("/").pop()}` : p.firma;
   }
 
-  /** El Guardián elige luego cuál nombrar (sabe qué ha escrito el cliente); el Cliente Torpe se queda con la primera. */
-  private unaVez(ps: Problema[]): Problema[] {
-    return this.talCual ? ps : unaVezPorPantalla(ps);
-  }
-
   /** Mira en la versión publicada las páginas del cambio (y, si alguna es nueva, otras de su tipo): lo que ya fallaba allí no es del cambio. */
   private async mirarBase(r: Revision) {
     if (!r.problemas.length || !r.paginas.length) return;
@@ -154,9 +147,7 @@ export class Banco {
     const suyas = r.paginas.filter((p) => existsSync(join(dir, p)));
     const tipos = new Set(r.paginas.filter((p) => !suyas.includes(p)).map(tipoDePagina));
     const parecidas = [...tipos].flatMap((t) => [...this.huellaBase.keys()].filter((p) => tipoDePagina(p) === t).slice(0, 3));
-    const paginas = [...new Set([...suyas, ...parecidas])].filter((p) => !this.miradas.has(p));
-    if (!paginas.length) return;
-    for (const p of paginas) this.miradas.add(p);
+    const paginas = [...new Set([...suyas, ...parecidas])];
     const s = await servir(dir);
     const vistos = [...recursosRotos(dir, paginas), ...(await mirarEnNavegador(this.browser, s.url, paginas))];
     s.server.close();

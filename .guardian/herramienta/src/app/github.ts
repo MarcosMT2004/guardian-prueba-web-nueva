@@ -148,16 +148,6 @@ export async function conMemoria<T>(clave: string, segundos: number, hacer: () =
   cargarMemoria();
   const porDetras = () => !sinInternet && void traer(clave, segundos, hacer).catch(() => {});
   const c = memoria.get(clave);
-  if (c && porReleer.delete(clave) && !sinInternet) {
-    // se espera a GitHub, pero poco: si tarda o se corta, vale lo de antes (si ha contestado que ya no está, no)
-    const viejo = Symbol();
-    const tope = new Promise<typeof viejo>((ok) => setTimeout(ok, ESPERA_RELEER, viejo).unref());
-    const nuevo = await Promise.race([traer(clave, segundos, hacer), tope]).catch((e) => {
-      if (!memoria.has(clave)) throw e;
-      return viejo;
-    });
-    if (nuevo !== viejo) return nuevo as T;
-  }
   if (c) {
     if (c.hasta <= Date.now() && !((fallos.get(clave)?.hasta ?? 0) > Date.now())) porDetras();
     if (!masViejo || c.leido < masViejo) masViejo = c.leido;
@@ -179,16 +169,6 @@ export function edadDeLoServido(): number {
   const edad = masViejo ? (Date.now() - masViejo) / 1000 : 0;
   masViejo = 0;
   return edad;
-}
-
-// Lo que hay que volver a leer antes de enseñarlo. Lo usa «Instalar el Guardián»: Marcos vuelve ahí justo después
-// de aceptar algo en GitHub, y con lo de hace cinco minutos parecía que no había servido (23-12).
-const porReleer = new Set<string>();
-const ESPERA_RELEER = 6000;
-export function releer(repo: string) {
-  cargarMemoria();
-  for (const k of memoria.keys()) if ((k.includes(`${repo}/`) && !k.endsWith("/jobs")) || k.endsWith(repo)) porReleer.add(k);
-  if (!sinInternet) for (const k of [...fallos.keys()]) if (k.includes(repo)) fallos.delete(k);
 }
 
 /**
@@ -285,7 +265,7 @@ export async function historial(repo: string, cuantas = 25): Promise<Paso[]> {
   return Promise.all((datos.workflow_runs as any[]).map((run) => paso(repo, run)));
 }
 
-const fallosRecientes = new Map<number, { cuando: number; extra: Partial<Paso> }>(); // y lo que se pudo saber sin el aviso
+const fallosRecientes = new Map<number, number>();
 
 /** Lo guardado de una ejecución. Si el archivo se quedó a medias (un apagón), como si no estuviera: se vuelve a leer. */
 function leerGuardado(archivo: string): any {
@@ -333,15 +313,16 @@ async function paso(repo: string, run: any): Promise<Paso> {
   let fallo = false;
   // si falló hace poco, no se vuelve a intentar en cada pantalla (sería lento): cada 5 minutos como mucho
   const ultimoFallo = fallosRecientes.get(run.id);
-  if (ultimoFallo && Date.now() - ultimoFallo.cuando < 5 * 60 * 1000) return { ...base, ...ultimoFallo.extra };
+  if (ultimoFallo && Date.now() - ultimoFallo < 5 * 60 * 1000) return { ...base, estado: run.conclusion === "success" ? "publicado" : "error", sinAviso: "error" };
   try {
     resultado = await resultadoDelArtefacto(repo, run.id);
     if (!resultado) ({ resultado, agrupado } = await resultadoDelRegistro(repo, run.id));
   } catch {
     fallo = true; // GitHub no respondió: no se guarda, y se vuelve a intentar dentro de 5 minutos
+    fallosRecientes.set(run.id, Date.now());
   }
   // «agrupado»: el Guardián esperó, vio que el cliente había guardado algo más nuevo y lo revisó todo junto en la siguiente
-  const estado: Paso["estado"] = agrupado ? "agrupado" : (resultado?.veredicto ?? (run.conclusion === "success" ? await acabadoBien(repo, run.id) : "error"));
+  const estado: Paso["estado"] = agrupado ? "agrupado" : (resultado?.veredicto ?? (run.conclusion === "success" ? "publicado" : "error"));
   let estadoFinal = estado;
   let error: ErrorExplicado | undefined;
   if (estado === "error") {
@@ -350,20 +331,11 @@ async function paso(repo: string, run: any): Promise<Paso> {
   }
   const sinAviso: Paso["sinAviso"] = fallo ? "error" : !resultado && !agrupado ? "no-guardado" : undefined;
   const extra = { estado: estadoFinal, resultado, ...(sinAviso ? { sinAviso } : {}), ...(error && !error.frenado ? { error } : {}) };
-  if (fallo) fallosRecientes.set(run.id, { cuando: Date.now(), extra });
-  else {
+  if (!fallo) {
     mkdirSync(join(CACHE_DIR, repo.replace("/", "__")), { recursive: true });
     writeFileSync(archivo, JSON.stringify(extra));
   }
   return { ...base, ...extra };
-}
-
-/** Una ejecución que acabó bien pero sin aviso que leer: qué hizo, según los trabajos que GitHub se saltó. */
-async function acabadoBien(repo: string, ejecucion: number): Promise<"publicado" | "esperando" | "agrupado"> {
-  const j = await pedirConCache(`/repos/${repo}/actions/runs/${ejecucion}/jobs`, 86400).catch(() => undefined); // ya ha terminado: no cambia
-  const saltado = (nombre: string) => ((j?.jobs ?? []) as any[]).some((t) => t.name === nombre && t.conclusion === "skipped");
-  if (saltado("revisar")) return "agrupado"; // había otro más nuevo y se revisó con él
-  return saltado("publicar") ? "esperando" : "publicado"; // revisado y sin publicar: espera el visto bueno
 }
 
 /** Qué paso falló en una ejecución, en palabras normales. */
@@ -637,47 +609,7 @@ export async function actualizacionesAbiertas(repo: string): Promise<{ numero: n
 /** La propuesta de esa rama que sigue abierta y lleva ya esta versión de la herramienta (la huella va en su texto). */
 export async function propuestaAbierta(repo: string, rama: string, huella: string): Promise<string | undefined> {
   const prs = (await pedirConCache(`/repos/${repo}/pulls?state=open&per_page=50`, 60)) as any[];
-  const pr = prs.find((p) => p.head?.ref === rama && String(p.body ?? "").includes(huella));
-  if (!pr) return undefined;
-  // si se aceptó otra propuesta que toca el mismo archivo, GitHub ya no deja aceptar esta: es como si no estuviera, y se
-  // puede preparar otra vez sobre lo de ahora (abrirPullRequest pone al día la misma rama)
-  const choca = await pedirConCache(`/repos/${repo}/pulls/${pr.number}`, 60).then((p: any) => p.mergeable === false, () => false);
-  return choca ? undefined : pr.html_url;
-}
-
-/**
- * ¿Salió el correo al cliente? Se sabe por los pasos que dio GitHub en un cambio frenado. Si falla, el paso sale
- * igual como bueno (el cambio ya está revisado): lo que lo cuenta es el aviso que va detrás.
- */
-export function correoDeLosPasos(pasos: { name: string; conclusion: string | null }[]): "sale" | "falla" | "sin-poner" | undefined {
-  const correo = pasos.find((p) => p.name === "Correo al cliente")?.conclusion;
-  if (!correo) return undefined;
-  if (correo === "skipped") return "sin-poner";
-  return correo === "success" && pasos.find((p) => p.name === "Avisar si el correo no ha salido")?.conclusion !== "success" ? "sale" : "falla";
-}
-
-/** Lo mismo con la ejecución entera. Sin los datos del correo, «publicar» se salta y viene sin pasos. */
-export function correoDeLosTrabajos(trabajos: { name: string; conclusion: string | null; steps?: { name: string; conclusion: string | null }[] }[]) {
-  if (trabajos.some((t) => t.name === "publicar" && t.conclusion === "skipped")) return "sin-poner" as const;
-  return correoDeLosPasos(trabajos.flatMap((t) => t.steps ?? []));
-}
-
-export async function estadoCorreo(repo: string, ejecucion: number) {
-  const j = await pedirConCache(`/repos/${repo}/actions/runs/${ejecucion}/jobs`, 86400); // ya ha terminado: no cambia
-  return correoDeLosTrabajos(j.jobs);
-}
-
-/**
- * ¿Le llegan los correos al cliente? Lo dice el último que tenía que salir. Un cambio frenado siempre manda uno; uno
- * publicado con avisos, solo si están encendidos (AVISOS_AL_CLIENTE): si no salió, se mira el anterior.
- */
-export async function correoAlCliente(pasos: Pick<Paso, "id" | "rama" | "estado">[], leer: (id: number) => ReturnType<typeof estadoCorreo>) {
-  for (const p of pasos) {
-    if (p.rama !== "contenido" || !["frenado", "publicado-con-avisos"].includes(p.estado)) continue;
-    const correo = await leer(p.id);
-    if (p.estado === "frenado" || correo === "sale" || correo === "falla") return correo;
-  }
-  return undefined;
+  return prs.find((p) => p.head?.ref === rama && String(p.body ?? "").includes(huella))?.html_url;
 }
 
 /** Para programas fuera de la app (semáforo del móvil, ronda 6): leer y escribir en GitHub con el mismo token. */

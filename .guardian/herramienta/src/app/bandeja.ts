@@ -3,7 +3,7 @@
 //   1 = la web está mal ahora (cambio frenado, error del Guardián, publicación fallida)
 //   2 = la web no está bien protegida (Guardián a medias, más frágil tras un cambio tuyo)
 //   3 = se puede mejorar (Guardián sin actualizar, reglas sin poner, un cliente que repite el mismo aviso)
-import { cambiosDelCliente, revisandoOtro, type EstadoWeb } from "./estado.js";
+import { cambiosDelCliente, type EstadoWeb } from "./estado.js";
 import type { Web } from "./registro.js";
 import { estaAceptado } from "./aceptados.js";
 
@@ -15,7 +15,6 @@ export interface Pendiente {
   enlace: string; // dónde se arregla: el sitio exacto, nunca la ficha a secas
   accion?: { texto: string; ruta: string }; // si se arregla desde la propia fila: el botón y a dónde se manda
   arreglo?: "guardian"; // se arregla actualizando el Guardián de la web
-  puesta?: true; // la web aún no tiene el Guardián: en su ficha sale como el paso que toca, no como un aviso
   fecha?: string; // cuándo pasó (para ordenar dentro de la misma urgencia)
   tono?: "acento"; // te toca a ti, pero no hay nada roto: en lima, no en rojo
 }
@@ -41,11 +40,8 @@ export function pendientes(estados: EstadoWeb[]): Pendiente[] {
     for (const x of e.pendientesExtra ?? []) ps.push({ web: w, ...x, ...(x.arreglo === "guardian" ? actualizarGuardian(e, x.hacer) : {}) });
     const yaSale = e.pendientesExtra?.some((x) => x.arreglo === "guardian"); // el mismo arreglo no se pide dos veces
     if (e.sinPermiso) ps.push({ web: w, urgencia: 3, que: "Conéctala para ver aquí sus cambios", hacer: `En GitHub, marca «${w.repo?.split("/")[1]}» en el token de la app`, enlace: "https://github.com/settings/personal-access-tokens" });
-    const proteger = w.tipo === "prueba" ? 3 : 2; // en una web de pruebas no hay cliente que proteger
-    if (e.repo && !e.repo.guardianInstalado && e.instalar) ps.push({ web: w, urgencia: proteger, puesta: true, que: "Falta poner el Guardián", hacer: "La app te lleva paso a paso", enlace: `${base}/instalar` });
     if (!e.repo?.guardianInstalado) continue;
-    if (e.correo === "falla") ps.push({ web: w, urgencia: 2, que: "El último correo al cliente no salió", hacer: "Casi siempre es la clave. Revisa los datos del correo en GitHub", enlace: `${base}/instalar#correo` });
-    if (e.correo === "sin-poner") ps.push({ web: w, urgencia: 3, que: "Al cliente no le llega ningún correo cuando se frena un cambio", hacer: "Pon los cinco datos del correo en GitHub", enlace: `${base}/instalar#correo` });
+    const proteger = w.tipo === "prueba" ? 3 : 2; // en una web de pruebas no hay cliente que proteger
     const cambios = cambiosDelCliente(e.pasos);
     const ultimo = cambios[0];
     if (ultimo?.estado === "frenado") {
@@ -53,10 +49,10 @@ export function pendientes(estados: EstadoWeb[]): Pendiente[] {
       ps.push({ web: w, urgencia: 1, que: `Cambio frenado${a ? `: ${a.donde}, ${a.que}` : ""}`, hacer: a ? a.hacer : "Mira el aviso", enlace: `${base}/historial?cambio=${ultimo.id}`, fecha: ultimo.fecha });
     }
     // ronda 6, mejora 5: un cambio delicado (precio, teléfono, página borrada…) espera el visto bueno
-    if (ultimo?.estado === "esperando" && !revisandoOtro(e.pasos)) ps.push({ web: w, urgencia: 1, tono: "acento", que: `Un cambio delicado espera tu visto bueno${ultimo.resultado?.delicados?.length ? `: ${ultimo.resultado.delicados[0]}` : ""}`, hacer: "Míralo y, si está bien, publícalo con un clic", enlace: `${base}/historial?cambio=${ultimo.id}`, fecha: ultimo.fecha });
+    if (ultimo?.estado === "esperando") ps.push({ web: w, urgencia: 1, tono: "acento", que: `Un cambio delicado espera tu visto bueno${ultimo.resultado?.delicados?.length ? `: ${ultimo.resultado.delicados[0]}` : ""}`, hacer: "Míralo y, si está bien, publícalo con un clic", enlace: `${base}/historial?cambio=${ultimo.id}`, fecha: ultimo.fecha });
     if (ultimo?.estado === "error") ps.push({ web: w, urgencia: 1, que: "El Guardián falló al revisar el último cambio", hacer: "Mira el registro en GitHub", enlace: `${base}/historial?cambio=${ultimo.id}`, fecha: ultimo.fecha });
-    if (!e.repo.ramaContenido) ps.push({ web: w, urgencia: proteger, que: "Falta un paso para que el Guardián revise lo que guarda el cliente", hacer: "La rama «contenido» se crea sola en un minuto. Si no aparece, aquí te dice qué mirar", enlace: `${base}/instalar#rama` });
-    else if (e.repo.ramaPrincipal !== "contenido") ps.push({ web: w, urgencia: proteger, que: "Lo que guarda el cliente se publica sin pasar por el Guardián", hacer: `En los ajustes de GitHub, en «Default branch», pulsa el botón de la derecha de «${e.repo.ramaPrincipal}», elige «contenido» y pulsa «Update»`, enlace: `${e.repo.url}/settings` });
+    if (!e.repo.ramaContenido) ps.push({ web: w, urgencia: proteger, que: "Falta un paso para que el Guardián revise lo que guarda el cliente", hacer: "En GitHub, crea la rama «contenido» a partir de «main»", enlace: `${e.repo.url}/branches` });
+    else if (e.repo.ramaPrincipal !== "contenido") ps.push({ web: w, urgencia: proteger, que: "Lo que guarda el cliente se publica sin pasar por el Guardián", hacer: `En los ajustes de GitHub, pon «contenido» como rama principal en lugar de «${e.repo.ramaPrincipal}»`, enlace: `${e.repo.url}/settings` });
     if (e.alDia === false && !yaSale) ps.push({ web: w, urgencia: 3, que: "Hay una versión nueva del Guardián", ...actualizarGuardian(e, "La web sigue protegida con la que tiene. Pulsa el botón y acepta la propuesta en GitHub") });
     // reglas propuestas que todavía no están en el panel de la web (si no se pudo leer el panel, por la última prueba)
     if (e.ramasViejas?.length) ps.push({ web: w, urgencia: 3, que: `${e.ramasViejas.length === 1 ? "Queda 1 rama vieja" : `Quedan ${e.ramasViejas.length} ramas viejas`} de propuestas ya aceptadas o cerradas en GitHub (${e.ramasViejas.join(", ")})`, hacer: "No molestan, pero ensucian. Se borran con un clic", enlace: `${base}#por-hacer`, accion: { texto: "Borrarlas", ruta: `${base}/ramas` } });
