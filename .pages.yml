@@ -27,3 +27,24 @@ content:
           - {name: nombre, label: Nombre, type: string, pattern: {regex: "^[^<>]*$", message: No uses los signos < ni >}, required: true}
           - {name: precio, label: Precio, type: string, pattern: {regex: "^[^<>]*$", message: No uses los signos < ni >}, required: true}
           - {name: foto, label: Foto, type: image, required: true, options: {maxsize: 20MB}}
+
+# Botones del menú para arreglar un apuro sin ayuda (los pone el Guardián)
+actions:
+  - name: deshacer
+    label: Deshacer mi último cambio
+    icon: Undo02
+    workflow: deshacer.yml
+    cancelable: false
+    confirm:
+      title: ¿Deshacer tu último cambio?
+      message: Lo último que guardaste vuelve a estar como antes. Tarda unos 5 minutos en verse en la web. Si pulsas otra vez, se deshace también el anterior.
+      button: Sí, deshacer
+  - name: revisar
+    label: Volver a revisar mi web
+    icon: CheckmarkCircle02
+    workflow: guardian.yml
+    cancelable: false
+    confirm:
+      title: ¿Volver a revisar tu web?
+      message: Se comprueba otra vez lo último que has guardado. Si está bien, se publica solo en unos 5 minutos. Si algo falla, tu web se queda como está ahora.
+      button: Sí, revisar
