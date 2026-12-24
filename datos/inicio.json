@@ -1,9 +1,9 @@
 {
   "titulo": "Prueba Guardián",
   "lema": "Pan de leña desde 1950, ahora también los domingos",
-  "presentacion": "Pan hecho cada mañana en un horno de leña, a dos pasos de la plaza.",
-  "foto": "/img/subidas/no-existe.jpg",
-  "foto_alt": "Hogazas recién salidas del horno",
+  "presentacion": "Cuenta en dos o tres frases quién eres, qué ofreces y a quién va dirigido. Este texto se cambia desde el panel.",
+  "foto": "/img/subidas/portada.jpg",
+  "foto_alt": "Foto de portada",
   "servicios": [
     {
       "nombre": "Primer servicio",
@@ -18,6 +18,6 @@
       "descripcion": "Una frase que lo explique."
     }
   ],
-  "contacto": "Llámanos o escríbenos.",
+  "contacto": "Escríbenos y te contestamos en el día.",
   "enlace_contacto": "https://example.com/contacto"
 }

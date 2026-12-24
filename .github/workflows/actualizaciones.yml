@@ -24,7 +24,7 @@ permissions:
   actions: write
 
 env:
-  FLUJO_PUBLICAR: "publicar.yml" # p. ej. publicar.yml (como en guardian.yml)
+  FLUJO_PUBLICAR: "" # p. ej. publicar.yml (como en guardian.yml)
 
 jobs:
   unir:

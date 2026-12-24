@@ -53,7 +53,7 @@ permissions:
   contents: read
 
 env:
-  FLUJO_PUBLICAR: "publicar.yml" # p. ej. publicar.yml
+  FLUJO_PUBLICAR: "" # p. ej. publicar.yml
   PIP_PAQUETES: "" # paquetes de Python que necesita la web para generarse, p. ej. pillow
   # Pages CMS guarda cada archivo en un cambio aparte (sube la foto, luego la entrada que la usa…). Lo que está
   # bien se publica al momento. Si algo se frena o lleva avisos, se espera a que pasen estos minutos desde que
