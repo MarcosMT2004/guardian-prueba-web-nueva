@@ -4,10 +4,11 @@
 // el servidor le manda cada línea nueva).
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { token } from "./github.js";
+import { guardarJson } from "./guardar.js";
 
 export interface Paso {
   titulo: string;
@@ -38,6 +39,8 @@ export interface Tarea {
   aviso?: string;
   /** A dónde ir al acabar, si no es la ficha de una web (Herramientas). */
   resultado?: { url: string; texto: string };
+  /** Si sale mal, a dónde volver para intentarlo otra vez (con el formulario ya relleno). */
+  volver?: string;
 }
 
 const CARPETA = "datos/tareas";
@@ -50,6 +53,12 @@ if (existsSync(CARPETA))
       const t: Tarea = JSON.parse(readFileSync(join(CARPETA, f), "utf-8"));
       const log = join(CARPETA, `${t.id}.log`);
       t.lineas = existsSync(log) ? readFileSync(log, "utf-8").replace(/\n$/, "").split("\n").slice(-5000) : [];
+      if (t.estado === "en-curso") {
+        // la app se cerró mientras trabajaba: ya no hay nadie haciéndola
+        t.estado = "mal";
+        t.fin = t.inicio;
+        t.lineas.push("La app se cerró antes de acabar.", "Qué hacer: vuelve a empezarla. Se hace en una copia, así que no se ha estropeado nada.", "Se ha parado.");
+      }
       tareas.set(t.id, t);
     } catch {
       /* un archivo dañado no impide arrancar */
@@ -87,6 +96,7 @@ export function lanzar(datos: Omit<Tarea, "id" | "pasoActual" | "estado" | "line
   const id = `${new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14)}-${datos.webId}`;
   const t: Tarea = { ...datos, id, pasoActual: 0, estado: "en-curso", lineas: [], inicio: Date.now() };
   tareas.set(id, t);
+  guardar(t); // ya al empezar: si la app se cierra a mitad, al volver se ve que se quedó sin acabar
   void correr(t);
   return t;
 }
@@ -121,11 +131,19 @@ async function correr(t: Tarea) {
   terminar(t, "bien");
 }
 
+function guardar(t: Tarea) {
+  const { lineas, alAcabar, ...datos } = t;
+  try {
+    guardarJson(join(CARPETA, `${t.id}.json`), datos);
+  } catch {
+    /* disco lleno o archivo bloqueado: la tarea sigue igual, y la app no se puede caer por esto */
+  }
+}
+
 function terminar(t: Tarea, estado: EstadoTarea) {
   t.estado = estado;
   t.fin = Date.now();
   escribir(t, estado === "bien" ? "✓ Terminado." : "Se ha parado.");
-  const { lineas, alAcabar, ...guardar } = t;
-  writeFileSync(join(CARPETA, `${t.id}.json`), JSON.stringify(guardar, null, 2));
+  guardar(t);
   avisos.emit(`fin:${t.id}`, estado);
 }

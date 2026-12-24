@@ -31,7 +31,7 @@ export type ProblemaVigilante = Omit<Pendiente, "web">;
  */
 export function problemasDelVigilante(o: { ahora: Date; vigilancia?: { fecha: string; url?: string }; flujoVigilar?: string; caducaToken?: Date; urlFlujo?: string }): ProblemaVigilante[] {
   const ps: ProblemaVigilante[] = [];
-  const enlace = o.urlFlujo ?? o.vigilancia?.url ?? "https://github.com/MarcosMT2004/tfm/actions/workflows/vigilar.yml";
+  const enlace = o.urlFlujo ?? o.vigilancia?.url ?? "https://github.com";
   if (o.flujoVigilar?.startsWith("disabled")) {
     const porque = o.flujoVigilar === "disabled_inactivity" ? "porque el repositorio lleva 60 días sin cambios" : "";
     ps.push({ urgencia: 1, que: `GitHub ha apagado la vigilancia diaria${porque ? ` ${porque}` : ""}: tus webs publicadas no se están mirando`, hacer: "Actívala en GitHub con el botón «Enable workflow»", enlace });
@@ -46,8 +46,8 @@ export function problemasDelVigilante(o: { ahora: Date; vigilancia?: { fecha: st
     if (quedan <= 14)
       ps.push({
         urgencia: quedan <= 3 ? 1 : 2,
-        que: quedan <= 0 ? "Tu token de GitHub ha caducado: la app ya no puede leer tus webs" : `Tu token de GitHub caduca en ${quedan} ${quedan === 1 ? "día" : "días"}: luego la app no podrá leer tus webs ni deshacer`,
-        hacer: "Hazte uno nuevo en GitHub (Settings → Developer settings) y ponlo en «Conexión con GitHub»",
+        que: quedan <= 0 ? "Tu clave de GitHub ha caducado: la app ya no puede leer tus webs" : `Tu clave de GitHub caduca en ${quedan} ${quedan === 1 ? "día" : "días"}: luego la app no podrá leer tus webs ni deshacer`,
+        hacer: "Hazte una nueva en GitHub (Settings → Developer settings) y ponla en «Conexión con GitHub»",
         enlace: "/token",
       });
   }

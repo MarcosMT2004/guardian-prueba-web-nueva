@@ -93,8 +93,17 @@ export function inicial(nombre: string) {
   return html`<span class="inicial" aria-hidden="true">${[...nombre.trim()][0]?.toUpperCase() ?? "?"}</span>`;
 }
 
+/** La pantalla de la app para una propuesta de GitHub («…/pull/7»). Lo que no sea una propuesta se deja como está. */
+export const enlacePropuesta = (web: string, url: string) => url.replace(/^https:\/\/github\.com\/.*\/pull\/(\d+)$/, `/web/${web}/propuesta/$1`);
+/** Propuesta hecha: lo siguiente es verla y aceptarla. */
+export const aVerla = (w: { id: string }, url: string) => ({ redirigir: enlacePropuesta(w.id, url) });
+
+/** Las ayudas que lleva el nombre de un campo en el panel («Título (por ejemplo «Il muro»)», «Series (Aer, Retratos…)») sobran al decir dónde está. */
+export const sinAyudas = (campo: string) => campo.replace(/\s*\((?:(?:opcional|por ejemplo|p\. ?ej|ej\.|deja )[^()]*|[^()]*…)\)/gi, "");
+
 /** «Proyectos › Casa del lago › Título»: lo de delante, suave; el campo, que es lo que se busca, destacado. */
 export function ruta(campo: string): Html {
+  campo = sinAyudas(campo);
   const corte = campo.lastIndexOf(" › ") + 3;
   return corte > 2 ? html`<span class="ruta"><span>${campo.slice(0, corte)}</span>${campo.slice(corte)}</span>` : html`<span class="ruta">${campo}</span>`;
 }
@@ -254,9 +263,11 @@ const LOGO = readFileSync(new URL("./estatico/icono.svg", import.meta.url), "utf
   .replace("<svg ", '<svg width="30" height="30" aria-hidden="true" ');
 
 /** «Datos de GitHub de hace 4 min»: si la pantalla enseña lo que ya se sabía mientras llega lo nuevo (mejora 1). */
-export function lineaEdad(segundos: number): string {
+export function lineaEdad(segundos: number, porQue?: string): string {
   if (segundos < 600) return ""; // hasta 10 minutos no merece la pena decirlo
   const cuanto = segundos < 3600 ? `${Math.round(segundos / 60)} min` : segundos < 86400 ? `${Math.round(segundos / 3600)} h` : `${Math.round(segundos / 86400)} días`;
+  // si GitHub no contesta, lo nuevo no va a llegar solo: se dice por qué
+  if (porQue) return `<p class="edad-datos edad-sin-internet" role="status"><strong>Lo que ves es de hace ${cuanto}.</strong> ${esc(porQue)}. <a href="/token">Revisar la conexión</a></p>`;
   return `<p class="edad-datos" role="status">Datos de GitHub de hace ${cuanto}. Se están poniendo al día; si hay algo nuevo, te avisará.</p>`;
 }
 
@@ -286,7 +297,7 @@ export function pagina(p: Pagina): string {
   <a class="marca" href="/">${LOGO.trim()}Guardián</a>
   <nav class="menu" aria-label="Principal">${MENU.map((m) => entradaMenu(m, p)).join("")}</nav>
   ${menuWebs(p.webId)}
-  <div class="pie"><span>Esta app no cambia tus webs: solo propone cambios que tú aceptas en GitHub.</span><a href="/token">Conexión con GitHub</a></div>
+  <div class="pie"><span>Nada cambia en tus webs hasta que tú lo aceptas.</span><a href="/token">Conexión con GitHub</a></div>
 </header>
 <main id="contenido">
 <!--edad-->

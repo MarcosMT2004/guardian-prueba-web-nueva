@@ -67,8 +67,15 @@ function seForma(palabra: string, marcas: string, veces = 2): boolean {
   return false;
 }
 
+/**
+ * Palabras de cualquier carta que el diccionario no trae y se parecen a otra que sí («ajillo», «bajillo»). Salen de
+ * pasar 161 palabras de bar y restaurante: avisaba de 16, y un aviso falso cada semana hace que se dejen de leer.
+ */
+const DE_CARTA = new Set("ajillo boletus carrillera carrilleras lechazo lechazos salpicón escalivada mahonesa burrata foie rúcula quinoa tartar risotto risottos canelón canelones albariño".split(" "));
+
 /** ¿Está bien escrita? Vale tal cual, en minúsculas o con un comienzo como «des», «re» o «anti». */
 export function conoce(palabra: string): boolean {
+  if (DE_CARTA.has(palabra.toLowerCase())) return true;
   for (const p of new Set([palabra, palabra.toLowerCase()])) {
     if (seForma(p, "")) return true;
     for (let n = 1; n < p.length - 2; n++)
@@ -115,9 +122,9 @@ export function corregir(palabra: string): string | undefined {
   return undefined;
 }
 
-const palabrasDe = (texto: string) => texto.match(/\p{L}+/gu) ?? [];
+export const palabrasDe = (texto: string) => texto.match(/\p{L}+/gu) ?? [];
 /** Fuera enlaces, correos, etiquetas, archivos y código: no se escriben con las reglas de ortografía. */
-const sinCodigo = (texto: string) => texto.replace(/<[^>]*>|\S*[/@#_\d\\]\S*|\S+\.\p{L}{2,}\S*/gu, " · ");
+export const sinCodigo = (texto: string) => texto.replace(/<[^>]*>|\S*[/@#_\d\\]\S*|\S+\.\p{L}{2,}\S*/gu, " · ");
 /** Los campos del panel donde se escribe texto normal (no fechas, fotos, opciones ni código). */
 const DE_TEXTO = new Set(["string", "text", "rich-text"]);
 /** … y los que, aun siendo texto, no lee nadie: el ancla de la página, una dirección, un código. */
@@ -130,7 +137,7 @@ function enEspanol(texto: string): boolean {
 }
 
 /** El texto de los archivos de datos, sin los nombres internos de los campos («"edicion":», «titulo:»). */
-const soloTexto = (datos: string) => sinCodigo(datos.replace(/\\n/g, "\n").replace(/"[\w-]+"\s*:|^[ \t-]*[\w-]+:/gm, " "));
+export const soloTexto = (datos: string) => sinCodigo(datos.replace(/\\n/g, "\n").replace(/"[\w-]+"\s*:|^[ \t-]*[\w-]+:/gm, " "));
 
 /** `webPublicada`: todo el texto de la web tal como está publicada; sus palabras se dan por buenas. */
 export function avisosDeOrtografia(cambios: { etiqueta: string; antes: unknown; despues: unknown; def?: { type?: string; name?: string } }[], webPublicada: string): Aviso[] {
@@ -145,6 +152,7 @@ export function avisosDeOrtografia(cambios: { etiqueta: string; antes: unknown; 
     for (const m of texto.matchAll(/\p{L}+/gu)) {
       const p = m[0];
       if (p.length < 4 || antes.has(p.toLowerCase())) continue;
+      if (/[^a-zñáéíóúü]/i.test(p)) continue; // «crème», «Søn»: lleva letras que el español no tiene, es de otro idioma
       // con mayúscula solo se mira si empieza la frase; en medio es un nombre propio
       const empieza = /(^|[.!?¡¿:\n«"])\s*$/.test(texto.slice(0, m.index));
       if (/\p{Lu}/u.test(p.slice(1)) || (/^\p{Lu}/u.test(p) && (!empieza || nombres.has(p)))) continue;

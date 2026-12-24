@@ -1,0 +1,13 @@
+# De mentira, para la prueba: tarda como una publicación y no publica nada.
+name: Publicar
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 45

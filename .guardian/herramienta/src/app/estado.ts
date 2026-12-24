@@ -1,14 +1,14 @@
 // El estado de una web en una frase, juntando lo que dice GitHub (¿está el Guardián?, ¿qué pasó con el
 // último cambio?) y lo que dejó el Cliente Torpe (informe y reglas).
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { actualizacionesAbiertas, propuestaAbierta, cabezaDeRama, conMemoria, ejecucionesDe, ErrorGitHub, EstadoRepo, estadoFlujo, estadoRepo, historial, leerArchivo, Paso, ramasViejas, token } from "./github.js";
+import { actualizacionesAbiertas, propuestaAbierta, propuestasDeLaApp, cabezaDeRama, conMemoria, correoAlCliente, ejecucionesDe, ErrorGitHub, EstadoRepo, estadoCorreo, estadoFlujo, estadoRepo, historial, leerArchivo, Paso, ramasViejas, token, SIN_CONEXION } from "./github.js";
 import { cambioSinRevisar } from "./vigilante.js";
 import { estadoPublicacion, mirarWebPublicada, ultimaFallida, type TipoPublicacion } from "./publicado.js";
 import { avisoDirectos } from "./directos.js";
 import { leerResumen } from "./explicar.js";
-import type { Web } from "./registro.js";
-import { apuntarTono, haceCuanto, type Tono } from "./vista.js";
+import { configDe, type Web } from "./registro.js";
+import { apuntarTono, haceCuanto, sinAyudas, type Tono } from "./vista.js";
 import type { Resumen } from "../cliente-torpe/informe.js";
 import { textoFragilidad } from "../cliente-torpe/fragilidad.js";
 import { ARCHIVO_VERSION, huellaHerramienta, versionAlDia } from "./instalar.js";
@@ -38,6 +38,8 @@ export interface EstadoWeb {
   alDia?: boolean;
   /** La propuesta de actualización ya hecha y sin aceptar en GitHub: entonces lo que falta es aceptarla. */
   propuestaGuardian?: string;
+  /** Lo que ha preparado la app y espera a que se acepte (sin la de actualizar el Guardián, que va aparte). */
+  propuestas?: Awaited<ReturnType<typeof propuestasDeLaApp>>;
   /** Idea 4: cómo fue la publicación tras el último cambio publicado, y si la web en internet responde. */
   publicacion?: { tipo: TipoPublicacion; url?: string; web?: string; responde?: boolean; alDia?: boolean };
   /** Idea 5: cuántas reglas propuestas faltan en el panel de la web (leído de GitHub). */
@@ -46,6 +48,8 @@ export interface EstadoWeb {
   ramasViejas?: string[];
   /** Ronda 8: el panel publicó cambios sin pasar por el Guardián y la web aún no tiene la versión que los revisa. */
   sinRevisar?: string;
+  /** ¿Le llegó al cliente el último correo que tenía que salir? (undefined: aún no ha hecho falta ninguno o no se sabe) */
+  correo?: Awaited<ReturnType<typeof estadoCorreo>>;
   /** Pendientes que añaden otras comprobaciones (publicación fallida, más frágil…), para la bandeja. */
   pendientesExtra?: Omit<import("./bandeja.js").Pendiente, "web">[];
   frase: string;
@@ -55,6 +59,15 @@ export interface EstadoWeb {
 
 /** Los cambios del cliente (rama contenido) que el Guardián ya terminó de revisar. */
 export const cambiosDelCliente = (pasos: Paso[]) => pasos.filter((p) => p.rama === "contenido" && !["en-curso", "sin-cambios", "agrupado"].includes(p.estado));
+
+/** GitHub deja leer la web, pero no sus cambios (al token le falta «Actions» o hay un corte): no se sabe cómo está, que no es lo mismo que estar bien. */
+export const sinHistorial = (e: Pick<EstadoWeb, "repo" | "errorGitHub" | "pasos">) => !!e.repo?.guardianInstalado && !!e.errorGitHub && !e.pasos.length;
+
+/** El cliente ha guardado algo más y se está revisando: el visto bueno al cambio de antes ya no publicaría nada. */
+export const revisandoOtro = (pasos: Paso[]) => pasos.find((p) => p.rama === "contenido")?.estado === "en-curso";
+
+/** Cuántas veces se ha guardado algo desde el panel. Lo que sube Marcos a «contenido» no demuestra que el panel funcione. */
+export const guardadosEnElPanel = (pasos: Paso[]) => cambiosDelCliente(pasos).filter((p) => p.titulo.endsWith("(via Pages CMS)")).length;
 
 /**
  * Lo que la app mira sola cada minuto (mejora 7): cuántos cambios frenados hay sin arreglar y una «firma»
@@ -93,6 +106,7 @@ export async function estadoWeb(web: Web, conHistorial = true): Promise<EstadoWe
     try {
       e.repo = await estadoRepo(web.repo);
       if (conHistorial && e.repo.guardianInstalado) e.pasos = await historial(web.repo);
+      e.correo = await correoAlCliente(e.pasos, (id) => estadoCorreo(web.repo!, id)).catch(() => undefined);
       if (e.repo.guardianInstalado) e.alDia = versionAlDia(e.repo.version ?? undefined, huellaLocal());
       // antes de decir «sin actualizar», se mira GitHub de verdad: la PR puede haberse aceptado hace un momento
       if (e.alDia === false) {
@@ -112,6 +126,7 @@ export async function estadoWeb(web: Web, conHistorial = true): Promise<EstadoWe
         if (directos) (e.pendientesExtra ??= []).push({ ...directos, enlace: directos.enlace || `/web/${web.id}#por-hacer` });
         if (directos?.urgencia === 1) e.sinRevisar = directos.que;
       }
+      if (conHistorial) e.propuestas = (await propuestasDeLaApp(web.repo).catch(() => [])).filter((p) => p.rama !== "guardian-actualizar");
       if (conHistorial) e.ramasViejas = await ramasViejas(web.repo).catch(() => undefined);
       // ronda 6, mejora 6: actualizaciones de Dependabot que siguen abiertas (las que no se pudieron unir solas)
       if (conHistorial && e.repo.guardianInstalado) {
@@ -130,7 +145,7 @@ export async function estadoWeb(web: Web, conHistorial = true): Promise<EstadoWe
         if (panel) e.reglasSinPoner = reglas.filter((r) => !reglaPuesta(panel, r)).length;
       }
     } catch (err: any) {
-      e.errorGitHub = token() ? explicarErrorGitHub(err, web.repo) : "Sin token de GitHub: solo se ven los datos locales";
+      e.errorGitHub = token() ? explicarErrorGitHub(err, web.repo) : "Sin conectar GitHub: solo se ven los datos locales";
       e.errorGitHubTecnico = String(err?.message ?? err);
       e.sinPermiso = err?.estado === 404;
     }
@@ -154,12 +169,18 @@ export async function estadoWeb(web: Web, conHistorial = true): Promise<EstadoWe
 export function explicarErrorGitHub(err: unknown, repo: string): string {
   const estado = err instanceof ErrorGitHub ? err.estado : undefined;
   if (estado === 0) return "Modo sin internet: se enseña lo último que se guardó";
-  if (estado === 404) return `GitHub no encuentra «${repo}»: o el nombre está mal o el token no tiene permiso para ver ese repositorio`;
-  if (estado === 401) return "El token de GitHub no vale (caducado o borrado): pon uno nuevo";
+  if (estado === 404) return `GitHub no encuentra «${repo}»: o el nombre está mal o la clave no tiene permiso para ver ese repositorio`;
+  if (estado === 401) return "La clave de GitHub no vale (caducada o borrada): pon una nueva";
+  const hasta = err instanceof ErrorGitHub ? err.hasta : undefined;
+  if (hasta) return `GitHub no deja preguntar más por ahora: vuelve a las ${hasta.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })}`;
   if (estado === 403 || estado === 429) return "GitHub no deja leer ahora (demasiadas peticiones seguidas o falta un permiso): prueba en unos minutos";
   if (estado && estado >= 500) return "GitHub está fallando ahora mismo: prueba en unos minutos";
   return "No hay conexión con GitHub: mira que haya internet";
 }
+
+/** Un error para enseñarlo en pantalla. Los que escribe la app ya se entienden; los de GitHub se explican. */
+export const enClaro = (e: any, repo = ""): string =>
+  e instanceof ErrorGitHub && (e.estado === SIN_CONEXION || [401, 403, 404, 429].includes(e.estado) || e.estado >= 500) ? explicarErrorGitHub(e, repo) : e?.message ?? String(e);
 
 /**
  * Pulido 12-12: qué aviso de GitHub va arriba en «Mis webs». Antes, si fallaba una sola web, salía
@@ -169,7 +190,7 @@ export function avisoGitHub(estados: EstadoWeb[]): { tipo: "nada" | "sin-token" 
   const conRepo = estados.filter((e) => e.web.tipo !== "ajena");
   const webs = conRepo.filter((e) => e.errorGitHub);
   if (!webs.length) return { tipo: "nada", webs };
-  if (webs.some((e) => e.errorGitHub!.startsWith("Sin token"))) return { tipo: "sin-token", webs };
+  if (webs.some((e) => e.errorGitHub!.startsWith("Sin conectar"))) return { tipo: "sin-token", webs };
   return { tipo: webs.length === conRepo.length ? "todas" : "algunas", webs };
 }
 
@@ -192,19 +213,21 @@ function frase(e: EstadoWeb): Frase {
   if (!e.repo && e.web.tipo === "ajena") return { frase: "Solo para pruebas", detalle: torpe, tono: "neutro" };
   if (e.sinPermiso) return { frase: "Sin conectar", detalle: "Falta darle permiso a la app en GitHub para ver aquí los cambios. A la web no le pasa nada por esto", tono: "neutro" };
   if (!e.repo) return { frase: e.errorGitHub ? "No se pudo leer GitHub" : "Sin repositorio", detalle: e.errorGitHub ? `${torpe}. ${e.errorGitHub}` : torpe, tono: "neutro" };
-  if (!e.repo.guardianInstalado) return { frase: "Sin Guardián", detalle: torpe, tono: "neutro" };
+  if (!e.repo.guardianInstalado) return { frase: "Sin Guardián", detalle: e.resumen && e.reglas && e.reglasSinPoner === 0 ? `Su panel ya tiene las reglas. Sin ellas, el cliente podía romperla de ${e.resumen.rompenRealistas} formas` : torpe, tono: "neutro" };
   if (!e.repo.ramaContenido) return { frase: "Guardián a medias", detalle: "Falta la rama «contenido», donde guarda el cliente", tono: "aviso" };
+  if (sinHistorial(e)) return { frase: "No se pudo leer el historial", detalle: e.errorGitHub!, tono: "neutro" };
   const cambios = cambiosDelCliente(e.pasos);
   const ultimo = cambios[0];
   const enCurso = e.pasos.find((p) => p.rama === "contenido" && p.estado === "en-curso");
   const panelEnMain = e.repo.ramaPrincipal !== "contenido";
-  if (enCurso) return { frase: "Revisando un cambio ahora", detalle: enCurso.titulo, tono: "acento" };
+  if (enCurso) return { frase: "Revisando un cambio ahora", detalle: "Suele tardar un minuto o dos; hasta 4 si hay algo que avisar", tono: "acento" };
   if (ultimo?.estado === "frenado") {
     const motivo = ultimo.resultado?.avisos.find((a) => a.grave);
-    return { frase: "Último cambio frenado", detalle: motivo ? `${motivo.donde}: ${motivo.que}` : ultimo.titulo, tono: "mal" };
+    return { frase: "Último cambio frenado", detalle: motivo ? `${sinAyudas(motivo.donde)}: ${motivo.que}` : ultimo.titulo, tono: "mal" };
   }
+  if (ultimo?.estado === "error") return { frase: "El Guardián falló al revisar", detalle: "El último cambio no se ha revisado ni publicado", tono: "mal" };
   // ronda 6, mejora 5: un cambio delicado que espera el visto bueno de Marcos
-  if (ultimo?.estado === "esperando") return { frase: "Un cambio espera tu visto bueno", detalle: ultimo.resultado?.delicados?.[0] ?? ultimo.titulo, tono: "acento" };
+  if (ultimo?.estado === "esperando") return { frase: "Un cambio espera tu visto bueno", detalle: sinAyudas(ultimo.resultado?.delicados?.[0] ?? ultimo.titulo), tono: "acento" };
   if (e.sinRevisar && e.web.tipo !== "prueba") return { frase: "Se publicaron cambios sin revisar", detalle: `${e.sinRevisar}. Actualiza el Guardián para que también los mire`, tono: "mal" };
   // en una web de pruebas no hay cliente que proteger
   if (panelEnMain && e.web.tipo === "prueba") return { frase: "Web de pruebas", detalle: "Su panel guarda sin pasar por el Guardián. No hay ningún cliente detrás", tono: "neutro" };
@@ -230,8 +253,8 @@ async function publicacion(web: Web, e: EstadoWeb): Promise<EstadoWeb["publicaci
   if (url) {
     // Si la web se publica tal cual desde la raíz del repositorio, su portada tiene que ser la de main. Si se
     // genera al publicar (la de Víctor), no: el index.html guardado en main puede ser viejo sin que pase nada.
-    const cfg = web.config && existsSync(web.config) ? JSON.parse(readFileSync(web.config, "utf-8")) : undefined;
-    const portada = cfg?.salida === "." && !cfg.construir?.trim() ? await leerArchivo(repo, "index.html").catch(() => undefined) : undefined;
+    const cfg = configDe(web);
+    const portada = cfg.salida === "." && !cfg.construir?.trim() ? await leerArchivo(repo, "index.html").catch(() => undefined) : undefined;
     const m = await conMemoria(`web:${url}`, 120, () => mirarWebPublicada(url, portada));
     Object.assign(r, { web: url, responde: m.responde, alDia: m.alDia });
   }

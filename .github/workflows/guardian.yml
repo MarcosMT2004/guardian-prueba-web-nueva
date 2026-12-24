@@ -38,7 +38,7 @@ on:
   workflow_dispatch: # lo lanzan el flujo «Deshacer», el visto bueno de la app y el botón «Volver a revisar mi web» del panel
     inputs:
       aprobado:
-        description: "Visto bueno de Marcos a un cambio delicado: la huella (sha) del cambio de «contenido» que ha visto"
+        description: "Visto bueno a un cambio delicado: la huella (sha) del cambio de «contenido» que ha visto"
         required: false
         default: ""
       payload: # lo manda Pages CMS cuando el cliente pulsa su botón. No se usa (lo escribe quien pulsa)
@@ -53,18 +53,20 @@ permissions:
   contents: read
 
 env:
-  FLUJO_PUBLICAR: "" # p. ej. publicar.yml
+  FLUJO_PUBLICAR: "publicar.yml" # p. ej. publicar.yml
   PIP_PAQUETES: "" # paquetes de Python que necesita la web para generarse, p. ej. pillow
-  # Pages CMS guarda cada archivo en un cambio aparte (sube la foto, luego la entrada que la usa…). Se
-  # esperan unos minutos y solo se revisa el último cambio de la «sesión»: así no se frena ni se avisa al
-  # cliente por un paso a medias que el siguiente ya arregla. 0 = revisar cada cambio al momento.
+  # Pages CMS guarda cada archivo en un cambio aparte (sube la foto, luego la entrada que la usa…). Lo que está
+  # bien se publica al momento. Si algo se frena o lleva avisos, se espera a que pasen estos minutos desde que
+  # guardó: si guarda otra cosa, se revisa todo junto y del paso a medias no se dice nada. 0 = no esperar.
   ESPERA_MINUTOS: "3"
-  # Si el cambio se publica pero hay algo raro (una foto muy recortada, un texto de relleno…), ¿se le escribe al
-  # cliente? «no»: solo recibe correo cuando el cambio se frena.
+  # Si el cambio se publica pero hay algo raro (una foto muy recortada, un texto de relleno…), o si espera el
+  # visto bueno, ¿se le escribe al cliente? «no»: solo recibe correo cuando el cambio se frena.
   AVISOS_AL_CLIENTE: "si"
 
+# Una revisión cada vez por rama. En la cola solo queda la más nueva, que revisa también lo de las anteriores. Cada
+# rama tiene su cola: si compartieran una, un cambio de Marcos en «main» tiraría la revisión pendiente del cliente.
 concurrency:
-  group: guardian
+  group: guardian-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -74,23 +76,29 @@ jobs:
     if: github.ref_name == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # para ver si hay otra ejecución detrás
     outputs:
       cuantos: ${{ steps.mirar.outputs.cuantos }}
       base: ${{ steps.mirar.outputs.base }}
     steps:
-      - name: Esperar a que el cliente acabe de guardar
-        if: contains(github.event.head_commit.message, '(via Pages CMS)')
-        run: sleep $(( ${ESPERA_MINUTOS:-0} * 60 ))
       - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
       - name: Buscar cambios del panel guardados en main
         id: mirar
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          base=$(git merge-base origin/contenido origin/main 2>/dev/null || git rev-parse origin/main)
-          cuantos=$(git log --first-parent --no-merges --format=%s "$base..origin/main" | grep -c '(via Pages CMS)$' || true)
-          if [ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]; then cuantos=despues; fi # hay algo más nuevo: lo mira la siguiente ejecución
+          # se mira hasta el cambio de esta ejecución: «main» puede haber avanzado ya con lo que publica el Guardián
+          base=$(git merge-base origin/contenido "$GITHUB_SHA" 2>/dev/null || echo "$GITHUB_SHA")
+          cuantos=$(git log --first-parent --no-merges --format=%s "$base..$GITHUB_SHA" | grep -c '(via Pages CMS)$' || true)
+          # si hay otra ejecución detrás, lo mira ella todo junto. Se pregunta por la ejecución y no por la rama: lo que
+          # sube el propio Guardián no lanza ninguna, y nadie lo miraría
+          ultima=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/guardian.yml/runs?branch=$GITHUB_REF_NAME&per_page=1" --jq '.workflow_runs[0].run_number') || ultima=0
+          if [ "$cuantos" != 0 ] && [ "${ultima:-0}" -gt "$GITHUB_RUN_NUMBER" ]; then cuantos=despues; fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "cuantos=$cuantos" >> "$GITHUB_OUTPUT"
 
@@ -101,6 +109,9 @@ jobs:
     if: needs.directos.outputs.cuantos == '0'
     permissions:
       contents: write
+    concurrency: # lo que escribe en las ramas, por turnos y sin perder ninguno («queue: max»: hacen cola hasta 100)
+      group: guardian-publicar
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 5 # límite: si algo se cuelga, no gasta los minutos del mes
     steps:
@@ -113,50 +124,28 @@ jobs:
           git config user.email "guardian@users.noreply.github.com"
           if git ls-remote --exit-code origin contenido >/dev/null; then
             git checkout -B contenido origin/contenido
-            git merge --no-edit -X ours origin/main # si los dos tocaron la misma línea, no se pierde lo del cliente
+            # solo hasta el cambio de esta ejecución: si después el cliente ha guardado en «main», eso está sin revisar
+            git merge --no-edit -X ours "$GITHUB_SHA" # si los dos tocaron la misma línea, no se pierde lo del cliente
           else
-            git checkout -B contenido origin/main
+            git checkout -B contenido "$GITHUB_SHA"
           fi
           git push origin contenido
 
-  # Espera a que el cliente acabe de guardar. Si mientras tanto ha guardado otra cosa, esta ejecución no
-  # revisa nada: lo hará la siguiente, que compara «contenido» con «main» y por tanto ve la sesión entera.
-  # (Con «concurrency», GitHub deja en cola solo la ejecución más nueva.)
-  esperar:
-    if: github.ref_name == 'contenido'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10 # límite: si algo se cuelga, no gasta los minutos del mes
-    outputs:
-      ultimo: ${{ steps.mirar.outputs.ultimo }}
-    steps:
-      - name: Esperar a que el cliente acabe de guardar
-        id: mirar
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then sleep $(( ${ESPERA_MINUTOS:-0} * 60 )); fi
-          ahora=$(gh api "repos/${{ github.repository }}/git/ref/heads/contenido" --jq .object.sha)
-          if [ "$ahora" = "$GITHUB_SHA" ]; then
-            echo "ultimo=si" >> "$GITHUB_OUTPUT"
-          else
-            echo "ultimo=no" >> "$GITHUB_OUTPUT"
-            echo "El cliente ha guardado algo más nuevo: lo revisa la siguiente ejecución, con todos los cambios juntos." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
   revisar:
-    needs: [esperar, directos]
+    needs: directos
     # un cambio de «contenido» (lo normal) o los que el panel ha guardado directamente en «main»
     if: >-
-      !cancelled() && (needs.esperar.outputs.ultimo == 'si' ||
+      !cancelled() && (github.ref_name == 'contenido' ||
       (needs.directos.result == 'success' && needs.directos.outputs.cuantos != '0' && needs.directos.outputs.cuantos != 'despues'))
     runs-on: ubuntu-latest
     timeout-minutes: 20 # límite: si algo se cuelga, no gasta los minutos del mes
     outputs:
       resultado: ${{ steps.guardian.outcome }} # success: se puede publicar; failure: frenado
       veredicto: ${{ steps.veredicto.outputs.veredicto }}
+      seguro: ${{ steps.veredicto.outputs.seguro }} # «si»: se publica sin esperar por si guarda algo más
       correo: ${{ secrets.CORREO_SERVIDOR != '' && 'si' || 'no' }}
     env:
-      BASE: ${{ needs.directos.outputs.base || 'origin/main' }} # con qué se compara: lo publicado antes del cambio
+      BASE: ${{ needs.directos.outputs.base }} # con qué se compara lo guardado en «main»: lo publicado antes del cambio
     steps:
       - name: Versión nueva (rama contenido)
         uses: actions/checkout@v4
@@ -166,7 +155,14 @@ jobs:
           persist-credentials: false # si no, el token se queda escrito en .git/config
 
       - name: Versión publicada (rama main)
-        run: git -C despues worktree add --detach ../antes "$BASE"
+        run: |
+          # lo último publicado que «contenido» ya tiene. Con «main» a secas, un cambio de Marcos que aún no ha pasado a
+          # «contenido» parecería que lo ha quitado el cliente. Si hay más de uno, es que ya tiene todo: vale «main»
+          if [ -z "$BASE" ]; then
+            BASE=$(git -C despues merge-base --all origin/main HEAD || true)
+            if [ "$(echo "$BASE" | wc -w)" != 1 ]; then BASE=origin/main; fi
+          fi
+          git -C despues worktree add --detach ../antes "$BASE"
 
       - name: ¿Herramienta dentro de la web?
         id: copia
@@ -194,12 +190,28 @@ jobs:
 
       - name: Instalar
         run: |
-          cd tfm && npm ci && npx playwright install --with-deps chromium && cd ..
+          # 1) la herramienta; 2) el navegador y las piezas de la web, y a la vez las letras de más
+          cat > herramienta.sh <<'FIN'
+          cd tfm && npm ci
+          FIN
+          cat > web.sh <<'FIN'
+          set -e
+          (cd tfm; npx playwright install --only-shell chromium) # la revisión no abre ventanas: basta el Chrome pequeño
           if [ -n "$PIP_PAQUETES" ]; then pip install --quiet $PIP_PAQUETES; fi
           for d in antes despues; do
-            if [ -f $d/package-lock.json ]; then (cd $d && npm ci); fi
+            if [ $d = despues ] && [ -d antes/node_modules ] && cmp -s antes/package-lock.json despues/package-lock.json && cmp -s antes/package.json despues/package.json && ! grep -qE '"(workspaces|postinstall|prepare)"' despues/package.json; then
+              cp -a antes/node_modules despues/ # son las mismas piezas: se copian en vez de bajarlas otra vez
+            elif [ -f $d/package-lock.json ]; then (cd $d; npm ci); fi
             if [ -f $d/requirements.txt ]; then pip install -r $d/requirements.txt; fi
           done
+          FIN
+          # a veces una descarga se queda parada: a los 5 minutos se corta y se prueba una vez más
+          intento() { timeout -k 10 "${LIMITE_INSTALAR:-300}" bash "$1"; }
+          intento herramienta.sh || intento herramienta.sh
+          # letras y librerías de más para Chrome: GitHub ya trae las que hacen falta. Si van lentas (el 23-12-2026, 12 minutos), se sigue sin ellas
+          (cd tfm && sudo env "PATH=$PATH" timeout -k 10 "${LIMITE_LETRAS:-60}" npx playwright install-deps chromium || echo "Se sigue sin las letras de más") &
+          intento web.sh || intento web.sh
+          wait
 
       - name: Guardián
         id: guardian
@@ -211,10 +223,13 @@ jobs:
           # el visto bueno vale solo para el cambio que Marcos vio (la misma huella)
           APROBADO: ${{ github.event_name == 'workflow_dispatch' && inputs.aprobado == github.sha && '--aprobado' || '' }}
 
-      - name: ¿Espera el visto bueno de Marcos?
+      - name: ¿Espera el visto bueno?
         id: veredicto
         if: always()
-        run: echo "veredicto=$(jq -r '.veredicto // ""' resultado.json 2>/dev/null)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "veredicto=$(jq -r '.veredicto // ""' resultado.json 2>/dev/null)" >> "$GITHUB_OUTPUT"
+          # borrar algo puede ser media faena (lo borra y lo vuelve a crear con otro nombre): no se publica al momento
+          echo "seguro=$(jq -r 'if .veredicto == "sin-cambios" or (.veredicto == "publicado" and (.borradas + .fotosBorradas | length) == 0) then "si" else "no" end' resultado.json 2>/dev/null)" >> "$GITHUB_OUTPUT"
 
       # Si una página cambió de nombre, el Guardián ha añadido su redirección. Se pasa a «publicar» solo eso,
       # no lo que hayan dejado los programas de la web.
@@ -249,34 +264,99 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
+      # si se frena un cambio del panel, el fallo lo pone «esperar»: puede ser un paso a medias
       - name: Marcar como fallido si no se publica
-        if: steps.guardian.outcome == 'failure' && (github.ref_name == 'contenido' || steps.veredicto.outputs.veredicto != 'frenado')
+        if: steps.guardian.outcome == 'failure' && (steps.veredicto.outputs.veredicto != 'frenado' || (github.ref_name == 'contenido' && github.event_name != 'push'))
+        run: exit 1
+
+  # Algo se frena, lleva avisos o borra: antes de decirle nada al cliente, se espera a que pasen ESPERA_MINUTOS desde que
+  # guardó. Si guarda otra cosa (o pulsa «Deshacer»), se acaba aquí: lo revisa la siguiente ejecución, que compara con lo
+  # publicado y ve todo junto.
+  esperar:
+    needs: revisar
+    if: "!cancelled() && github.event_name == 'push' && needs.revisar.result == 'success' && needs.revisar.outputs.seguro != 'si'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15 # límite: si algo se cuelga, no gasta los minutos del mes
+    permissions:
+      actions: read # para ver si hay otra ejecución detrás
+    outputs:
+      ultimo: ${{ steps.mirar.outputs.ultimo }}
+    steps:
+      - name: Esperar por si el cliente guarda algo más
+        id: mirar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GUARDADO: ${{ github.event.head_commit.timestamp }}
+        run: |
+          hasta=$(( $(date -d "$GUARDADO" +%s) + ${ESPERA_MINUTOS:-0} * 60 ))
+          tope=$(( $(date +%s) + ${ESPERA_MINUTOS:-0} * 60 )) # por si la hora del cambio está mal
+          if [ $hasta -gt $tope ]; then hasta=$tope; fi
+          while true; do
+            # ¿hay otra ejecución detrás? (que la rama haya cambiado no basta: lo que sube el Guardián no lanza ninguna)
+            # si GitHub no contesta, se sigue como si no hubiera nada más nuevo
+            ultima=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/guardian.yml/runs?branch=$GITHUB_REF_NAME&per_page=1" --jq '.workflow_runs[0].run_number') || ultima=0
+            if [ "${ultima:-0}" -gt "$GITHUB_RUN_NUMBER" ]; then
+              echo "ultimo=no" >> "$GITHUB_OUTPUT"
+              echo "El cliente ha guardado algo más nuevo: lo revisa la siguiente ejecución, con todos los cambios juntos." >> "$GITHUB_STEP_SUMMARY"
+              break
+            fi
+            if [ $(date +%s) -ge $hasta ]; then echo "ultimo=si" >> "$GITHUB_OUTPUT"; break; fi
+            sleep 10
+          done
+
+      - name: Hay algo más nuevo # la app lo lee para no enseñar el paso a medias
+        if: steps.mirar.outputs.ultimo == 'no'
+        run: echo "No se publica ni se avisa de este paso."
+
+      - name: Marcar como fallido si no se publica
+        if: steps.mirar.outputs.ultimo == 'si' && needs.revisar.outputs.resultado == 'failure' && github.ref_name == 'contenido'
         run: exit 1
 
   # Lo que escribe en el repositorio. No ejecuta nada de la web: solo mueve cambios entre ramas y manda el correo.
   publicar:
-    needs: [revisar, directos]
+    needs: [revisar, esperar, directos]
     # solo si hay algo que hacer: publicar, quitar de «main» o escribir al cliente (un cambio frenado en
-    # «contenido» sin correo puesto acaba en «revisar» y no gasta otro minuto)
+    # «contenido» sin correo puesto acaba antes y no gasta otro minuto), y si no ha guardado nada más nuevo
     if: >-
-      !cancelled() && ((needs.revisar.result == 'success' && needs.revisar.outputs.resultado == 'success' && needs.revisar.outputs.veredicto != 'esperando') ||
+      !cancelled() && needs.esperar.outputs.ultimo != 'no' && ((needs.revisar.result == 'success' && needs.revisar.outputs.resultado == 'success' && needs.revisar.outputs.veredicto != 'esperando') ||
       (github.ref_name == 'main' && (needs.revisar.outputs.veredicto == 'frenado' || needs.revisar.outputs.veredicto == 'esperando')) ||
-      (github.ref_name == 'contenido' && needs.revisar.outputs.resultado == 'failure' && needs.revisar.outputs.correo == 'si'))
+      (github.ref_name == 'contenido' && needs.revisar.outputs.resultado == 'failure' && needs.revisar.outputs.correo == 'si') ||
+      (github.ref_name == 'contenido' && needs.revisar.outputs.veredicto == 'esperando' && needs.revisar.outputs.correo == 'si'))
+    concurrency: # lo que escribe en las ramas, por turnos y sin perder ninguno («queue: max»: hacen cola hasta 100)
+      group: guardian-publicar
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
       actions: write # para lanzar el flujo que publica la web
     env:
-      BASE: ${{ needs.directos.outputs.base || 'origin/main' }}
+      BASE: ${{ needs.directos.outputs.base }}
       RESULTADO: ${{ needs.revisar.outputs.resultado }}
       VEREDICTO: ${{ needs.revisar.outputs.veredicto }}
     steps:
+      # Dos publicaciones a la vez chocan (24 de los 25 choques vistos en webs reales, con menos de 3 minutos entre
+      # guardados). Si la anterior sigue en marcha, se espera a que acabe, 5 minutos como mucho.
+      # Va antes de bajar las ramas: así no se quedan viejas durante la espera.
+      - name: Esperar a que acabe la publicación anterior
+        if: env.FLUJO_PUBLICAR != ''
+        run: |
+          for i in $(seq 30); do
+            en_marcha=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$FLUJO_PUBLICAR/runs?per_page=5" --jq '[.workflow_runs[] | select(.status != "completed")] | length') || break
+            if [ "$en_marcha" = 0 ]; then break; fi
+            sleep 10
+          done
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - name: Versión revisada
         uses: actions/checkout@v4
         with:
           path: despues
           fetch-depth: 0
+          # aquí solo se juntan ramas: no hace falta bajar las fotos y los archivos de la web
+          sparse-checkout: .guardian.json
+          sparse-checkout-cone-mode: false
 
       - name: Traer lo que dejó la revisión
         uses: actions/download-artifact@v4
@@ -294,15 +374,24 @@ jobs:
           archivo=$(jq -r '.redirecciones // ""' .guardian.json 2>/dev/null || true)
           if [ -n "$archivo" ] && [ -s ../redirecciones.patch ]; then
             case "$archivo" in */) archivo="$archivo*" ;; esac # «public/»: lo de dentro
+            git sparse-checkout disable 2>/dev/null || true # ahora sí hacen falta los archivos
             git apply --index --include="$archivo" ../redirecciones.patch
           fi
           if ! git diff --cached --quiet; then
             git commit -m "Guardián: redirección de las páginas que han cambiado de dirección"
-            git push origin HEAD:contenido
+            # si «contenido» ha avanzado mientras se revisaba, se le añade encima
+            git push origin HEAD:contenido || {
+              NUEVO=$(git rev-parse HEAD)
+              git fetch origin contenido
+              git checkout --detach FETCH_HEAD
+              git merge --no-edit "$NUEVO"
+              git push origin HEAD:contenido
+              git checkout --detach "$NUEVO"
+            }
           fi
-          NUEVO=$(git rev-parse HEAD)
+          NUEVO=$(git rev-parse HEAD) # solo se publica lo que se ha revisado
           git checkout -B main origin/main
-          git merge --no-edit "$NUEVO"
+          git merge --no-edit -X theirs "$NUEVO" # si Marcos tocó la misma línea, vale lo del cliente, igual que en «sincronizar»
           git push origin main
           if [ -n "$FLUJO_PUBLICAR" ]; then gh workflow run "$FLUJO_PUBLICAR" --ref main; fi
         env:
@@ -331,7 +420,10 @@ jobs:
           git config user.email "guardian@users.noreply.github.com"
           cambios=$(git log --first-parent --no-merges --format='%H %s' "$BASE..$GITHUB_SHA" | grep '(via Pages CMS)$' | cut -d' ' -f1)
           git checkout -B quitar "$GITHUB_SHA"
-          git revert --no-edit $cambios
+          # con mensaje propio y no el de Git («This reverts commit…»): el cambio sigue en «contenido», y
+          # «Deshacer» lo daría por deshecho y quitaría uno bueno de antes
+          git revert --no-commit $cambios
+          git commit -m "Guardián: fuera de la web hasta que se arregle (sigue en «contenido»)"
           # «-s ours»: contenido apunta que ya conoce esa marcha atrás, pero se queda con lo del cliente
           git checkout -B contenido origin/contenido
           if git merge --no-edit -X theirs "$GITHUB_SHA"; then git merge --no-edit -s ours quitar; else git merge --abort; fi
@@ -345,10 +437,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+      # dos fotos iguales no dicen nada: el correo no las enseña y tampoco van sueltas como adjunto
+      - name: Quitar la foto que el correo no enseña
+        if: hashFiles('correo.html') != ''
+        run: grep -q 'cid:comparacion.png' correo.html || rm -f capturas/comparacion.png
+
       - name: Correo al cliente
         id: correo
         continue-on-error: true # el cambio ya está publicado o frenado: que falle el correo no lo cambia
-        if: needs.revisar.outputs.correo == 'si' && hashFiles('correo.html') != '' && ((github.ref_name == 'contenido' && env.RESULTADO == 'failure') || (env.AVISOS_AL_CLIENTE == 'si' && env.VEREDICTO == 'publicado-con-avisos'))
+        if: needs.revisar.outputs.correo == 'si' && hashFiles('correo.html') != '' && ((github.ref_name == 'contenido' && env.RESULTADO == 'failure') || (env.AVISOS_AL_CLIENTE == 'si' && env.VEREDICTO == 'publicado-con-avisos') || (env.AVISOS_AL_CLIENTE == 'si' && env.VEREDICTO == 'esperando' && github.ref_name == 'contenido'))
         uses: dawidd6/action-send-mail@27bf7a883db6de205849f760badd38a1a3ce0dd0 # v24 (fijada: la etiqueta la puede mover su autor)
         with:
           server_address: ${{ secrets.CORREO_SERVIDOR }}
@@ -359,7 +456,7 @@ jobs:
           to: ${{ secrets.CORREO_CLIENTE }}
           bcc: ${{ secrets.CORREO_COPIA }}
           from: Tu web <${{ secrets.CORREO_USUARIO }}>
-          subject: ${{ env.RESULTADO == 'failure' && 'Tu último cambio en la web no se ha publicado' || 'Tu cambio ya está en la web, pero mira esto' }}
+          subject: ${{ env.RESULTADO == 'failure' && 'Tu último cambio en la web no se ha publicado' || env.VEREDICTO == 'esperando' && 'Tu cambio está guardado y espera el visto bueno' || 'Tu cambio ya está en la web, pero mira esto' }}
           body: file://correo.txt # lo mismo, solo texto
           html_body: file://correo.html
           reply_to: ${{ secrets.CORREO_COPIA }} # si el cliente contesta, le llega a Marcos

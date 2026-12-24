@@ -6,6 +6,7 @@
 // Los estilos van dentro de cada etiqueta porque Gmail y Outlook quitan buena parte de los que van aparte, y no
 // hay imágenes de fuera: las capturas viajan dentro del propio correo («cid:», ronda 20) y se ven en su sitio, no
 // como archivos sueltos al final. El texto se entiende igual aunque el programa no las enseñe.
+import { execFileSync } from "node:child_process";
 import type { Resultado } from "./resultado.js";
 
 export interface DatosDelCorreo {
@@ -15,12 +16,39 @@ export interface DatosDelCorreo {
   /** Dirección del panel del cliente. Sin ella no sale el botón. */
   panel?: string;
   marca?: { nombre?: string; color?: string };
+  /** Cuántas veces ha guardado sin que se publique nada. Con más de una, lo que frena puede no ser lo último. */
+  sinPublicar?: number;
+  /** Lo delicado que espera el visto bueno de Marcos («Carta › Precio: de «12» a «15»»). Vacío si no espera nada. */
+  espera?: string[];
   /** Las imágenes que van en el correo (panel.png, comparacion.png). */
   adjuntos?: string[];
 }
 
+/**
+ * Cuántos cambios del panel siguen guardados sin publicar: los que hay en «contenido» y no en lo publicado, menos los
+ * deshechos (los firma el Guardián). Una foto subida no cuenta aparte: va con el cambio que la usa. Sin Git, no se sabe.
+ */
+export function cambiosSinPublicar(antes: string, despues: string): number | undefined {
+  const git = (carpeta: string, ...a: string[]) => execFileSync("git", ["-C", carpeta, ...a], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  try {
+    const lineas = git(despues, "log", "--no-merges", "--grep=(via Pages CMS)", "--format=%an|%s", `${git(antes, "rev-parse", "HEAD")}..HEAD`).split("\n").filter(Boolean);
+    const cuentan = lineas.filter((l) => !/Create \S.*\.(jpe?g|png|webp|avif|gif|heic|svg|pdf|mp4)\b/i.test(l));
+    const deshechos = cuentan.filter((l) => l.startsWith("Guardián|")).length;
+    return cuentan.length - 2 * deshechos;
+  } catch {
+    return undefined;
+  }
+}
+
 const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const mayuscula = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
+
+/** «/img/subidas/bodegon.jpg» → «bodegon.jpg»: el cliente elige la foto por su nombre, y la carpeta solo estorba. */
+export function sinCarpetas<C extends { antes: string; despues: string }>(c: C): C {
+  const corta = (v: string) => v.replace(/^«[^\s»]*\/([^\s\/»]+\.(?:jpe?g|png|webp|avif|gif|svg|heic|pdf))»$/i, "«$1»");
+  const [antes, despues] = [corta(c.antes), corta(c.despues)];
+  return antes === despues ? c : { ...c, antes, despues }; // si solo cambia la carpeta, hay que verla
+}
 
 /** No se sabe qué campo es: el aviso habla de todo lo que se ha cambiado a la vez. */
 const esDeTodo = (a: { donde: string }) => a.donde === "los cambios de esta vez";
@@ -55,31 +83,71 @@ ${d.cuerpo}
 /** Una captura dentro del correo. «cid:» es el nombre con el que el paso de envío adjunta el archivo. */
 const imagen = (archivo: string, alt: string) => `<img src="cid:${archivo}" alt="${alt}" width="552" style="display:block;width:100%;max-width:552px;height:auto;border:1px solid #dde1e6;border-radius:8px;">`;
 
-export function htmlDelCorreo(d: DatosDelCorreo): string {
-  // si ya se dice qué foto falta y en qué campo, el aviso de «una página enlaza una foto que no existe» es el mismo
-  const fotoYaDicha = d.avisos.some((a) => a.grave && !esDeTodo(a) && /no existe/.test(a.que));
-  const publicado = !d.avisos.some((a) => a.grave);
-  const graves = d.avisos.filter((a) => a.grave && !(fotoYaDicha && esDeTodo(a) && /^una página enlaza/.test(a.que)));
-  const leves = d.avisos.filter((a) => !a.grave);
-  const aviso = (a: DatosDelCorreo["avisos"][number]) => {
-    const donde = a.general ? "" : camino(a.donde);
-    return `<div style="margin:0 0 12px;padding:16px 18px;border-radius:8px;background:#f1f3f5;">
+/** Un aviso, en su recuadro: qué campo es, qué pasa y qué hacer. */
+const aviso = (a: DatosDelCorreo["avisos"][number]) => {
+  const donde = a.general ? "" : camino(a.donde);
+  return `<div style="margin:0 0 12px;padding:16px 18px;border-radius:8px;background:#f1f3f5;">
 <p style="margin:0 0 6px;font-size:17px;font-weight:bold;">${esDeTodo(a) ? "Tu web" : esc(mayuscula(a.donde.split(" › ").pop()!))}</p>
 <p style="margin:0 0 10px;">${esc(mayuscula(a.que.replace(/ \([^)]*→[^)]*\)/, "")))}.</p>
 <p style="margin:0;"><b>Qué hacer:</b> ${esc(mayuscula(a.hacer))}.${donde ? ` ${donde}` : ""}</p></div>`;
-  };
-  const cambio = (c: DatosDelCorreo["cambios"][number]) =>
-    `<li style="margin:0 0 6px;"><b>${esc(c.campo)}</b><br>Antes: ${esc(c.antes)}<br>${publicado ? "Ahora" : "Tu cambio"}: ${esc(c.despues)}</li>`;
+};
+
+/** Lo que se ha cambiado, diez cosas como mucho. `ahora`: cómo se llama lo nuevo («Ahora», «Tu cambio»). */
+const listaDeCambios = (titulo: string, cambios: DatosDelCorreo["cambios"], ahora: string) => {
+  const uno = (c: DatosDelCorreo["cambios"][number]) => `<li style="margin:0 0 6px;"><b>${esc(c.campo)}</b><br>Antes: ${esc(c.antes)}<br>${ahora}: ${esc(c.despues)}</li>`;
+  return cambios.length ? `${subtitulo(titulo)}<ul style="margin:0;padding-left:20px;">${cambios.slice(0, 10).map(sinCarpetas).map(uno).join("")}${cambios.length > 10 ? `<li>Y ${cambios.length - 10} más.</li>` : ""}</ul>` : "";
+};
+
+/** «Se borra la página «eventos/vendimia.json»» → «vendimia»: el cliente no sabe de archivos. */
+const sinArchivo = (e: string) => e.replace(/^(Se borra la página «)(?:[^»]*\/)?([^\/»]+)\.\w+»$/, "$1$2»");
+
+/**
+ * El cambio está bien, pero Marcos quiere verlo antes (un precio, una página borrada…). Sin este correo el cliente
+ * miraba la web, la veía igual y no sabía por qué; en el mes simulado del 23-12, hasta 23 horas.
+ */
+function correoDeEspera(d: DatosDelCorreo, espera: string[]): string {
+  const varios = (d.sinPublicar ?? 0) > 1;
+  const leves = d.avisos.filter((a) => !a.grave);
+  return hoja({
+    web: d.web,
+    marca: d.marca,
+    titulo: "Tu cambio está guardado",
+    frase: `${esc(d.marca?.nombre || "Quien lleva tu web")} lo mira antes de publicarlo. No tienes que hacer nada: cuando dé el visto bueno, saldrá en tu web.`,
+    cuerpo: [
+      varios ? `<p style="margin:24px 0 0;"><b>Tienes ${d.sinPublicar} cambios guardados sin publicar.</b> Saldrán juntos.</p>` : "",
+      subtitulo("Lo que se va a mirar") + `<ul style="margin:0;padding-left:20px;">${espera.slice(0, 10).map(sinArchivo).map((e) => `<li style="margin:0 0 6px;">${esc(e)}</li>`).join("")}${espera.length > 10 ? `<li>Y ${espera.length - 10} más.</li>` : ""}</ul>`,
+      // con varios, el botón podría quitar otro cambio
+      d.panel && !varios ? `<p style="margin:14px 0 0;">¿Lo has cambiado sin querer? En <a href="${esc(d.panel)}" style="color:${colorDe(d.marca)};">tu panel</a>, en «Acciones», pulsa «Deshacer mi último cambio».</p>` : "",
+      d.adjuntos?.includes("comparacion.png") ? subtitulo("Cómo está tu web y cómo quedaría") + imagen("comparacion.png", "Tu web en el móvil: a la izquierda, como está; a la derecha, con tu cambio") : "",
+      leves.length ? subtitulo("Ya que estás, mira también") + leves.map(aviso).join("\n") : "",
+      listaDeCambios("Lo que has cambiado", d.cambios, "Tu cambio"),
+    ].filter(Boolean).join("\n"),
+    pie: "¿Corre prisa o tienes dudas? Responde a este correo.",
+  });
+}
+
+export function htmlDelCorreo(d: DatosDelCorreo): string {
+  // si ya se dice qué foto falta y en qué campo, el aviso de «una página enlaza una foto que no existe» es el mismo
+  const fotoYaDicha = d.avisos.some((a) => a.grave && !esDeTodo(a) && /no existe/.test(a.que));
+  if (d.espera?.length) return correoDeEspera(d, d.espera);
+  const publicado = !d.avisos.some((a) => a.grave);
+  const graves = d.avisos.filter((a) => a.grave && !(fotoYaDicha && esDeTodo(a) && /^una página enlaza/.test(a.que)));
+  const leves = d.avisos.filter((a) => !a.grave);
+  // con varios cambios parados, el botón quitaría el último, que puede ser bueno (mes simulado del 23-12: así se perdían)
+  const varios = !publicado && (d.sinPublicar ?? 0) > 1;
   const cuerpo = [
+    varios ? `<p style="margin:24px 0 0;"><b>Tienes ${d.sinPublicar} cambios guardados sin publicar.</b> Saldrán todos en cuanto corrijas esto.${d.panel ? " Es mejor corregir que deshacer: el botón «Deshacer mi último cambio» quita solo lo último que guardaste, y el fallo puede venir de antes." : ""}</p>` : "",
     publicado ? subtitulo("Lo que hemos visto") : subtitulo(graves.length === 1 ? "Corrige esto y guarda otra vez" : `Corrige estas ${graves.length} cosas y guarda otra vez`),
     ...(publicado ? leves : graves).map(aviso),
     d.panel ? `<p style="margin:20px 0 0;"><a href="${esc(d.panel)}" style="display:inline-block;padding:13px 22px;border-radius:8px;background:${colorDe(d.marca)};color:#ffffff;font-weight:bold;text-decoration:none;">Abrir mi panel</a></p>` : "",
+    // el botón lo pone el Guardián en «Acciones»: una foto borrada, por ejemplo, vuelve con él (probado en Pages CMS el 23-12-2026)
+    d.panel && !publicado && !varios ? `<p style="margin:14px 0 0;">¿Prefieres dejarlo como estaba? En tu panel, en «Acciones», pulsa «Deshacer mi último cambio».</p>` : "",
     d.adjuntos?.includes("panel.png") ? subtitulo("El campo, en tu panel") + imagen("panel.png", "Dibujo de tu panel con el campo que hay que corregir marcado en rojo") : "",
     d.adjuntos?.includes("comparacion.png")
       ? subtitulo(publicado ? "Cómo se veía y cómo se ve ahora" : "Cómo está tu web y cómo quedaría") + imagen("comparacion.png", `Tu web en el móvil: a la izquierda, como ${publicado ? "estaba" : "está"}; a la derecha, con tu cambio`)
       : "",
     !publicado && leves.length ? subtitulo("Ya que estás, mira también") + leves.map(aviso).join("\n") : "",
-    d.cambios.length ? `${subtitulo(publicado ? "Lo que has cambiado" : "Lo que habías cambiado")}<ul style="margin:0;padding-left:20px;">${d.cambios.slice(0, 10).map(cambio).join("")}${d.cambios.length > 10 ? `<li>Y ${d.cambios.length - 10} más.</li>` : ""}</ul>` : "",
+    listaDeCambios(publicado ? "Lo que has cambiado" : "Lo que habías cambiado", d.cambios, publicado ? "Ahora" : "Tu cambio"),
   ];
   return hoja({
     web: d.web,

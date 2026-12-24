@@ -19,7 +19,7 @@ import { Resultado } from "./resultado.js";
 import { comprobacionesRapidas, datosOcultosBorrados } from "./comprobaciones.js";
 import { avisosDeFotos, avisosDeForma, fotosConUbicacion, leerFoto } from "./fotos.js";
 import { avisosDePersonales } from "./personales.js";
-import { anadirRedirecciones, avisosDeRedirecciones, emparejar, Par, sinLasQueBorro } from "./redirecciones.js";
+import { anadirRedirecciones, avisosDeRedirecciones, emparejar, Par, sinLasQueBorro, urlDePagina } from "./redirecciones.js";
 import { paginasHtml } from "../cliente-torpe/metamorficas.js";
 import { avisosDelContenido, sinRarosRepetidos } from "../cliente-torpe/contenido.js";
 import { avisosDelComprobador } from "./comprobador.js";
@@ -28,12 +28,14 @@ import { textoPintado } from "./texto-pintado.js";
 import { avisosDelAvisoWeb } from "./aviso-web.js";
 import { avisosDeDatosRepetidos } from "./datos-repetidos.js";
 import { avisosDeOrtografia } from "./ortografia.js";
+import { avisosDeCosasRaras } from "./raros.js";
+import { conNombre } from "./quien.js";
 import { avisosDeInvisibles } from "./invisibles.js";
 import { avisosDeBorrados } from "./borrados.js";
 import { avisosDeCodigoALaVista, avisosDeComido } from "./comido.js";
 import { avisosDeMalEscrito } from "./mal-escrito.js";
 import { huellas } from "../cliente-torpe/detector.js";
-import { avisosDeDespistes, avisosDeEnlacesPerdidos, avisosDeEntradas, avisosDeMarcasALaVista, rutasDeLaWeb, type EntradaMirada } from "./despistes.js";
+import { avisosDeDespistes, avisosDeEnlacesPerdidos, avisosDeEntradas, avisosDeMarcasALaVista, enlazaA, rutasDeLaWeb, type EntradaMirada } from "./despistes.js";
 import { sinRecorteDeAntes } from "./recorte-heredado.js";
 import { avisosDeIdiomas, gemelosDelPanel } from "./idiomas.js";
 import { capturasAntesDespues, elegirPagina } from "./capturas.js";
@@ -41,7 +43,7 @@ import { compararCapturas } from "./comparar.js";
 import { avisosDeRendimiento, medirPagina } from "./rendimiento.js";
 import { avisosDeTerceros, htmlDeLaWeb } from "./terceros.js";
 import { leerDatos } from "../cliente-torpe/datos.js";
-import { htmlDelCorreo, textoDelCorreo } from "./correo.js";
+import { cambiosSinPublicar, htmlDelCorreo, textoDelCorreo } from "./correo.js";
 import { avisosDelDetector, escribirMensaje } from "./mensaje.js";
 import { dibujarPanel } from "./foto-panel.js";
 import { type Arreglo, buscarCorte, fotoAArreglar, frasesDelArreglo, huellaGit, rehacerFoto, textoRecortado } from "./arreglos.js";
@@ -62,13 +64,16 @@ function entradasMiradas(dif: Diferencias, antes: string, despues: string): Entr
   const renombrada = (f: string) => dif.renombradas.find((r) => r.a === f)?.de;
   return dif.archivos.filter((f) => tocados.has(f.archivo)).map((f) => {
     const viejo = renombrada(f.archivo) ?? f.archivo;
-    const hermanas = dif.archivos.filter((h) => h !== f && h.campos === f.campos && dirname(h.archivo) === dirname(f.archivo) && existsSync(join(antes, h.archivo)));
+    const deSuColeccion = dif.archivos.filter((h) => h !== f && h.campos === f.campos && dirname(h.archivo) === dirname(f.archivo));
+    const hermanas = deSuColeccion.filter((h) => existsSync(join(antes, h.archivo)));
+    const nuevas = deSuColeccion.filter((h) => !hermanas.includes(h) && existsSync(join(despues, h.archivo)) && dif.archivos.indexOf(h) < dif.archivos.indexOf(f));
     return {
       etiqueta: f.etiqueta,
       campos: f.campos,
       datos: leerDatos(join(despues, f.archivo), f.formato),
       antes: existsSync(join(antes, viejo)) ? leerDatos(join(antes, viejo), f.formato) : undefined,
       hermanas: hermanas.map((h) => ({ nombre: nombre(h.archivo), datos: leerDatos(join(antes, h.archivo), h.formato) })),
+      nuevas: nuevas.map((h) => ({ nombre: nombre(h.archivo), datos: leerDatos(join(despues, h.archivo), h.formato) })),
     };
   });
 }
@@ -110,7 +115,10 @@ async function main() {
   const despistes = avisosDeDespistes(dif.cambios, publicado);
   avisos.push(...despistes);
   // faltas de ortografía en las palabras nuevas (ronda 7, idea 2): leve, con la palabra corregida
-  avisos.push(...avisosDeOrtografia(dif.cambios.filter((c) => !despistes.some((d) => d.donde === c.etiqueta)), publicado)); // un «Lorem ipsum» no tiene faltas: sobra entero
+  const sinDespistes = dif.cambios.filter((c) => !despistes.some((d) => d.donde === c.etiqueta)); // un «Lorem ipsum» no tiene faltas: sobra entero
+  const faltas = avisosDeOrtografia(sinDespistes, publicado);
+  // … y lo que no se parece al resto de la web: palabras casi iguales, signos de programa, enlaces a medio escribir
+  avisos.push(...faltas, ...avisosDeCosasRaras(sinDespistes.filter((c) => !faltas.some((f) => f.donde === c.etiqueta)), publicado));
   // el aviso con fechas (ronda 8): días al revés, ya pasados o sin fin
   avisos.push(...avisosDelAvisoWeb([...new Set(dif.cambios.map((c) => c.archivo))].filter((a) => a.endsWith("aviso.json")).map((archivo) => ({ archivo, datos: leerDatos(join(despues, archivo), "json") })), new Date()));
   // caracteres invisibles pegados de Word o WhatsApp (el texto no se parte, o el campo sale vacío)
@@ -204,7 +212,7 @@ async function main() {
   await banco.cerrar();
   // Si la versión publicada ya no se generaba, no hay con qué comparar: cuenta todo lo de la nueva.
   const problemas = sinRecorteDeAntes(r.problemas, banco.problemasBase, dif.cambios);
-  avisos.push(...avisosDelDetector(problemas, r.log, dif.cambios, dif.archivos));
+  avisos.push(...avisosDelDetector(problemas, r.log, dif.cambios, dif.archivos, dif.fotosNuevas));
   // Ubicación GPS de una foto subida: si la web generada no tiene más fotos con ubicación que la publicada,
   // es que la web la quita al rehacer las fotos y el aviso sobra (Ampliación 4). En webs que publican las
   // fotos tal cual (sin generar, o desde la raíz), la foto llega con su ubicación y el aviso se queda.
@@ -237,7 +245,7 @@ async function main() {
     }
     // terceros (YouTube, Google Maps, Instagram…) que la web empieza a cargar por lo que pegó el cliente
     avisos.push(...avisosDeTerceros({ antes: [...htmlDeLaWeb(join(banco.base, cfg.salida)).values()], despues: [...htmlDespues.values()], cambios: dif.cambios }));
-    avisos.push(...avisosDeVisibilidad({ cambios: dif.cambios, textoAntes, textoDespues, datos, hermanas, datosAntes, ahora: new Date() }));
+    avisos.push(...avisosDeVisibilidad({ cambios: dif.cambios, textoAntes, textoDespues, datos, hermanas, datosAntes, htmlDespues: [...htmlDespues.values()].join("\n"), ahora: new Date() }));
     // código pegado a medias que se traga el resto de la página (ronda 11): sustituye al «no aparece en la web» de ese campo
     const cambiados = new Set(dif.cambios.map((c) => c.etiqueta));
     const comido = await avisosDeComido({ cambios: dif.cambios, textos: textosDelPanel(despues, dif.archivos).filter((t) => !cambiados.has(t.etiqueta)), antes: htmlDeLaWeb(join(banco.base, cfg.salida)), despues: htmlDespues });
@@ -253,7 +261,13 @@ async function main() {
   }
   // si la web tiene archivo de redirecciones, se añaden en la versión nueva (el flujo de GitHub lo sube)
   if (cfg.redirecciones) anadirRedirecciones(despues, cfg.redirecciones, pares);
-  avisos.push(...avisosDeRedirecciones(sinLasQueBorro(pares, dif.entradasBorradas.filter((e) => !dif.renombradas.some((r) => r.de === e)).length), !!cfg.redirecciones, dif.entradasBorradas.length > 0));
+  const seVan = pares.filter((p) => !p.a).map((p) => p.de);
+  const htmlAntes = seVan.length > 1 ? htmlDeLaWeb(join(banco.base, cfg.salida)) : new Map<string, string>();
+  const enlazaAOtraQueSeVa = (de: string) => {
+    const pagina = [...htmlAntes.keys()].find((p) => urlDePagina(p) === de);
+    return !!pagina && enlazaA(htmlAntes.get(pagina)!, pagina, seVan.filter((p) => p !== de));
+  };
+  avisos.push(...avisosDeRedirecciones(sinLasQueBorro(pares, dif.entradasBorradas.filter((e) => !dif.renombradas.some((r) => r.de === e)).length, enlazaAOtraQueSeVa), !!cfg.redirecciones, dif.entradasBorradas.length > 0));
 
   // la página que se enseña en la vista previa: donde se ve el cambio
   const paginaVista = capturas && existsSync(copiaDespues) ? elegirPagina(paginasHtml(join(banco.base, cfg.salida)), paginasHtml(copiaDespues), dif.cambios) : undefined;
@@ -323,21 +337,24 @@ async function main() {
     for (const a of [...arreglo.textos, ...arreglo.fotos]) arreglo.huellas[a.archivo] = huellaGit(readFileSync(join(despues, a.archivo)));
     if (arreglo.textos.length || arreglo.fotos.length) {
       writeFileSync(join(dirArreglo, "arreglo.json"), JSON.stringify(arreglo, null, 2));
-      m.texto += `\n🛠️ Hay un arreglo preparado (para Marcos): ${frasesDelArreglo(arreglo).join("; ")}.\n`;
+      m.texto += `\n🛠️ Hay un arreglo preparado (para quien te lleva la web): ${frasesDelArreglo(arreglo).join("; ")}.\n`;
     }
   }
   // Ronda 6, mejora 5: si no rompe nada pero toca algo delicado (precio, teléfono, borrar una página…), no se
   // publica: espera el visto bueno de Marcos. «--aprobado» = Marcos ya lo ha visto (botón de la app).
   const delicados = !m.bloquea && !process.argv.includes("--aprobado") ? cambiosDelicados(dif, cfg.delicados) : [];
   if (delicados.length)
-    m.texto = [`# ⏸️ ${cfg.nombre}: el cambio está bien, pero espera el visto bueno de Marcos`, "", "Toca algo que Marcos quiere ver antes de publicarlo:", "", ...delicados.map((d) => `- ${d}`), "", "La web sigue como estaba hasta que lo apruebe desde la app del Guardián.", "", m.texto.replace(/^# .*\n+/, "")].join("\n");
+    m.texto = [`# ⏸️ ${cfg.nombre}: el cambio está bien, pero espera el visto bueno de quien te lleva la web`, "", "Toca algo que quien te lleva la web quiere ver antes de publicarlo:", "", ...delicados.map((d) => `- ${d}`), "", "La web sigue como estaba hasta que lo apruebe desde la app del Guardián.", "", m.texto.replace(/^# .*\n+/, "")].join("\n");
+  // el nombre de quien lleva la web, en todo lo que se va a leer: el informe, el correo y la app
+  m.texto = conNombre(m.texto, cfg.marca?.nombre);
+  for (const a of m.avisos) Object.assign(a, { que: conNombre(a.que, cfg.marca?.nombre), hacer: conNombre(a.hacer, cfg.marca?.nombre) });
   if (informe) writeFileSync(informe, m.texto);
   // el correo para el cliente (ronda 18): lo mismo, pero solo lo que él tiene que hacer
   const correo = arg("correo");
-  if (correo && m.avisos.length && !delicados.length) {
+  if (correo && (m.avisos.length || delicados.length)) {
     const repo = process.env.GITHUB_REPOSITORY;
     const adjuntos = ["panel.png", "comparacion.png"].filter((f) => capturas && existsSync(join(capturas, f)) && (f !== "comparacion.png" || vistaPrevia)); // dos fotos iguales no dicen nada
-    const html = htmlDelCorreo({ web: cfg.nombre, avisos: m.avisos, cambios: dif.cambios.map((c) => ({ campo: c.etiqueta, antes: corto(c.antes), despues: corto(c.despues) })), panel: repo && `https://app.pagescms.org/github/${repo}/contenido`, marca: cfg.marca, adjuntos });
+    const html = htmlDelCorreo({ web: cfg.nombre, avisos: m.avisos, cambios: dif.cambios.map((c) => ({ campo: c.etiqueta, antes: corto(c.antes), despues: corto(c.despues) })), panel: repo && `https://app.pagescms.org/github/${repo}/contenido`, marca: cfg.marca, adjuntos, sinPublicar: cambiosSinPublicar(antes, despues), espera: delicados });
     writeFileSync(correo, html);
     writeFileSync(correo.replace(/\.html$/, "") + ".txt", textoDelCorreo(html));
   }

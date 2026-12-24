@@ -32,11 +32,11 @@ permissions:
   contents: read
 
 env:
-  FLUJO_PUBLICAR: "" # p. ej. publicar.yml (como en guardian.yml)
+  FLUJO_PUBLICAR: "publicar.yml" # p. ej. publicar.yml (como en guardian.yml)
   PIP_PAQUETES: "" # paquetes de Python que necesita la web para generarse, p. ej. pillow
 
 concurrency:
-  group: guardian # el mismo que el Guardián: tu cambio y el del cliente no se publican a la vez
+  group: mi-cambio-${{ github.ref }} # cola propia: revisar tu cambio no tira la revisión pendiente del cliente
   cancel-in-progress: false
 
 jobs:
@@ -80,12 +80,28 @@ jobs:
 
       - name: Instalar
         run: |
-          cd tfm && npm ci && npx playwright install --with-deps chromium && cd ..
+          # 1) la herramienta; 2) el navegador y las piezas de la web, y a la vez las letras de más
+          cat > herramienta.sh <<'FIN'
+          cd tfm && npm ci
+          FIN
+          cat > web.sh <<'FIN'
+          set -e
+          (cd tfm; npx playwright install --only-shell chromium) # la revisión no abre ventanas: basta el Chrome pequeño
           if [ -n "$PIP_PAQUETES" ]; then pip install --quiet $PIP_PAQUETES; fi
           for d in antes despues; do
-            if [ -f $d/package-lock.json ]; then (cd $d && npm ci); fi
+            if [ $d = despues ] && [ -d antes/node_modules ] && cmp -s antes/package-lock.json despues/package-lock.json && cmp -s antes/package.json despues/package.json && ! grep -qE '"(workspaces|postinstall|prepare)"' despues/package.json; then
+              cp -a antes/node_modules despues/ # son las mismas piezas: se copian en vez de bajarlas otra vez
+            elif [ -f $d/package-lock.json ]; then (cd $d; npm ci); fi
             if [ -f $d/requirements.txt ]; then pip install -r $d/requirements.txt; fi
           done
+          FIN
+          # a veces una descarga se queda parada: a los 5 minutos se corta y se prueba una vez más
+          intento() { timeout -k 10 "${LIMITE_INSTALAR:-300}" bash "$1"; }
+          intento herramienta.sh || intento herramienta.sh
+          # letras y librerías de más para Chrome: GitHub ya trae las que hacen falta. Si van lentas (el 23-12-2026, 12 minutos), se sigue sin ellas
+          (cd tfm && sudo env "PATH=$PATH" timeout -k 10 "${LIMITE_LETRAS:-60}" npx playwright install-deps chromium || echo "Se sigue sin las letras de más") &
+          intento web.sh || intento web.sh
+          wait
 
       - name: Guardián al revés
         id: revisar
@@ -117,6 +133,9 @@ jobs:
   publicar:
     needs: revisar
     if: github.event_name == 'push'
+    concurrency: # el mismo turno que el Guardián: tu cambio y el del cliente no se publican a la vez
+      group: guardian-publicar
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
