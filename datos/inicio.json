@@ -3,7 +3,7 @@
   "lema": "Pan de leña desde 1950, ahora también los domingos",
   "presentacion": "Pan hecho cada mañana en un horno de leña, a dos pasos de la plaza.",
   "foto": "/img/subidas/portada.jpg",
-  "foto_alt": "Foto de portada",
+  "foto_alt": "Hogazas recién salidas del horno",
   "servicios": [
     {
       "nombre": "Primer servicio",
@@ -18,6 +18,6 @@
       "descripcion": "Una frase que lo explique."
     }
   ],
-  "contacto": "Escríbenos y te contestamos hoy.",
+  "contacto": "Escríbenos y te contestamos el mismo día.",
   "enlace_contacto": "https://example.com/contacto"
 }
