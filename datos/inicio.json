@@ -1,21 +1,21 @@
 {
-  "titulo": "Prueba Guardián, la mejor panadería de t",
+  "titulo": "Prueba Guardián",
   "lema": "Pan de leña desde 1950, ahora también los domingos",
-  "presentacion": "Somos un taller de barrio. Arreglamos bicicletas de paseo y de montaña, y te las dejamos listas en dos días.",
+  "presentacion": "Somos una panadería de barrio. Horneamos cada mañana con masa madre y harina de la comarca.",
   "foto": "/img/subidas/portada.jpg",
   "foto_alt": "Foto de portada",
   "servicios": [
     {
-      "nombre": "Primer servicio",
-      "descripcion": "Una frase que lo explique."
+      "nombre": "Pan de leña",
+      "descripcion": "Hogazas y barras, recién hechas a las ocho."
     },
     {
-      "nombre": "Segundo servicio",
-      "descripcion": "Una frase que lo explique."
+      "nombre": "Bollería",
+      "descripcion": "Cruasanes, magdalenas y cocas de temporada."
     },
     {
-      "nombre": "Tercer servicio",
-      "descripcion": "Una frase que lo explique."
+      "nombre": "Encargos",
+      "descripcion": "Tartas y pan para celebraciones, con dos días de antelación."
     }
   ],
   "contacto": "Escríbenos y te contestamos en el día.",
