@@ -4,7 +4,7 @@
 //   2 = la web no está bien protegida (Guardián a medias, más frágil tras un cambio tuyo)
 //   3 = se puede mejorar (Guardián sin actualizar, reglas sin poner, un cliente que repite el mismo aviso)
 import { cambiarRama } from "./puesta-en-marcha.js";
-import { cambiosDelCliente, revisandoOtro, type EstadoWeb } from "./estado.js";
+import { cambiosDelCliente, loUltimo, revisandoOtro, type EstadoWeb } from "./estado.js";
 import { avisosNuevos } from "./mensual.js";
 import type { Web } from "./registro.js";
 import { enlacePropuesta, sinAyudas } from "./vista.js";
@@ -23,9 +23,9 @@ export interface Pendiente {
   tono?: "acento"; // te toca a ti, pero no hay nada roto: en lima, no en rojo
 }
 
-/** Para el número del menú: cuántas cosas hay que hacer y si alguna está mal ahora. Las mejoras (3) no cuentan, porque no corren prisa; lo de hoy con los clientes («acento»), sí. `vigilante`: los avisos de la vigilancia. */
-export function contarPendientes(ps: { urgencia: number; tono?: "acento" }[], vigilante: { urgencia: number; tono?: "acento" }[] = []): [cuantas: number, urgente: boolean] {
-  const todo = [...ps, ...vigilante].filter((p) => p.urgencia < 3 || p.tono === "acento");
+/** Para el número del menú: cuántas cosas hay que hacer y si alguna está mal ahora. Las mejoras (3) no cuentan, porque no corren prisa. `aparte`: los avisos de la vigilancia y lo de hoy con los clientes («acento»), que sí. */
+export function contarPendientes(ps: { urgencia: number; tono?: "acento" }[], aparte: { urgencia: number; tono?: "acento" }[] = []): [cuantas: number, urgente: boolean] {
+  const todo = [...ps.filter((p) => p.urgencia < 3), ...aparte.filter((p) => p.urgencia < 3 || p.tono === "acento")];
   return [todo.length, todo.some((p) => p.urgencia === 1 && p.tono !== "acento")];
 }
 
@@ -50,9 +50,9 @@ export function pendientes(estados: EstadoWeb[]): Pendiente[] {
     for (const p of e.propuestas ?? []) ps.push({ web: w, urgencia: 3, tono: "acento", que: `Por aceptar: ${p.titulo}`, hacer: "Está preparada. Mira qué cambia y acéptala", enlace: `${base}/propuesta/${p.numero}`, fecha: p.fecha });
     if (!e.repo?.guardianInstalado) continue;
     if (e.correo === "falla") ps.push({ web: w, urgencia: 2, que: "El último correo al cliente no salió", hacer: "Casi siempre es la clave. Revisa los datos del correo en GitHub", enlace: `${base}/instalar#correo` });
-    if (e.correo === "sin-poner") ps.push({ web: w, urgencia: 3, que: "Al cliente no le llega ningún correo cuando se frena un cambio", hacer: "Pon los cinco datos del correo en GitHub", enlace: `${base}/instalar#correo` });
+    if (e.correo === "sin-poner") ps.push({ web: w, urgencia: 3, que: "Al cliente no le llega ningún correo cuando se frena un cambio", hacer: "Son tres datos. La app te dice cuáles y dónde van", enlace: `${base}/instalar#correo` });
     const cambios = cambiosDelCliente(e.pasos);
-    const ultimo = cambios[0];
+    const ultimo = loUltimo(e.pasos);
     if (ultimo?.estado === "frenado") {
       const a = ultimo.resultado?.avisos.find((x) => x.grave);
       ps.push({ web: w, urgencia: 1, que: `Cambio frenado${a ? `: ${sinAyudas(a.donde)}, ${a.que}` : ""}`, hacer: a ? a.hacer : "Mira el aviso", enlace: `${base}/historial?cambio=${ultimo.id}`, fecha: ultimo.fecha });

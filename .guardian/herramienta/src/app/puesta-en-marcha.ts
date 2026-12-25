@@ -21,6 +21,7 @@ export interface DatosPuesta {
   ramaContenido?: boolean;
   ramaPrincipal: string;
   correo?: "sale" | "falla" | "sin-poner"; // undefined: todavía no se ha frenado nada y no se sabe
+  alDia?: boolean; // ¿lleva la versión de hoy del Guardián?
   cambios: number; // cambios guardados desde el panel y ya revisados
 }
 
@@ -38,13 +39,16 @@ const ACEPTAR = "Ya está preparada. Mira qué cambia y acéptala; al volver a e
 export const cambiarRama = (rama: string) =>
   `En los ajustes de GitHub, en «Default branch», pulsa las dos flechas que hay a la derecha de «${rama}» (el lápiz no). Elige «contenido», pulsa «Update» y confirma con el botón rojo`;
 
-/** Los cinco datos del correo, con lo que va en cada uno. Son los «secretos» que usa plantillas/guardian.yml. */
+/** Los datos del correo, con lo que va en cada uno. Son los «secretos» que usa plantillas/guardian.yml. Con Gmail bastan tres. */
 export const DATOS_CORREO: [nombre: string, que: string][] = [
-  ["CORREO_SERVIDOR", "El servidor que manda el correo. Con Gmail, smtp.gmail.com"],
-  ["CORREO_USUARIO", "La dirección desde la que sale"],
-  ["CORREO_CLAVE", "Con Gmail, una «contraseña de aplicación», no la de siempre"],
+  ["CORREO_USUARIO", "Tu dirección de Gmail. Desde ella sale el correo, y a ella te llega copia"],
+  ["CORREO_CLAVE", "Una «contraseña de aplicación» de Gmail, no la de siempre"],
   ["CORREO_CLIENTE", "La dirección del cliente"],
-  ["CORREO_COPIA", "La tuya: te llega copia y, si el cliente contesta, te contesta a ti"],
+];
+/** Los que casi nadie necesita: sin ellos se usa Gmail, y la copia va a la dirección que envía. */
+export const DATOS_CORREO_OTROS: typeof DATOS_CORREO = [
+  ["CORREO_SERVIDOR", "Si no usas Gmail: el servidor que manda tu correo («SMTP»). Te lo dice quien te da el correo"],
+  ["CORREO_COPIA", "Si quieres la copia y las respuestas del cliente en otra dirección"],
 ];
 
 export function pasosPuesta(d: DatosPuesta): PasoPuesta[] {
@@ -97,8 +101,9 @@ export function pasosPuesta(d: DatosPuesta): PasoPuesta[] {
       texto:
         d.correo === "falla"
           ? "El último correo no salió. Casi siempre es la clave: revisa estos datos en GitHub y vuelve a probar."
-          : "En GitHub, pulsa «New repository secret» una vez por cada dato: el nombre va en «Name», lo tuyo en «Secret» y se guarda con «Add secret». Se marca como hecho cuando salga el primer correo. Después, invita al cliente en el panel: «Colaboradores» › «Invitar colaborador».",
-      boton: { texto: "Abrir los datos en GitHub", url: `${github}/settings/secrets/actions` },
+          : (d.alDia === false ? "Antes, actualiza el Guardián de esta web (el botón está debajo de los pasos): con el que lleva ahora, tres datos pueden no bastar y el correo no saldría. " : "") +
+            "Son tres datos que se guardan en GitHub, cifrados. Por cada uno: copia el nombre y pégalo en «Name», escribe lo tuyo en «Secret» y pulsa «Add secret». Se marca como hecho cuando salga el primer correo. Después, invita al cliente en el panel: «Colaboradores» › «Invitar colaborador».",
+      boton: { texto: "Añadir un dato en GitHub", url: `${github}/settings/secrets/actions/new` },
     },
   ];
   // toca el primero que falta; las reglas se pueden dejar para luego si el Guardián ya está puesto o propuesto (con ellas o sin ellas)

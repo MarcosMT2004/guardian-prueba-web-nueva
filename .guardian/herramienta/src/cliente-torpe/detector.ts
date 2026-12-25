@@ -38,12 +38,21 @@ function legible(direccion: string): string {
 }
 
 // ---------- 1. Generar la web ----------
-export function construir(carpeta: string, orden: string): Promise<{ ok: boolean; salida: string; ms: number }> {
-  const t = Date.now();
+/** Genera la web. Si falla, lo intenta una segunda vez: hay webs que fallan solas de vez en cuando, y eso no es culpa del cambio. */
+export async function construir(carpeta: string, orden: string): Promise<{ ok: boolean; salida: string; ms: number }> {
   // web de HTML ya hecho (lee lo del panel al abrirse): no hay nada que generar
-  if (!orden.trim()) return Promise.resolve({ ok: true, salida: "", ms: 0 });
+  if (!orden.trim()) return { ok: true, salida: "", ms: 0 };
+  const primera = await generar(carpeta, orden);
+  if (primera.ok || primera.ms >= TOPE_MS) return primera; // si se ha pasado de tiempo, repetir solo haría esperar más
+  return generar(carpeta, orden);
+}
+
+const TOPE_MS = 300_000;
+
+function generar(carpeta: string, orden: string): Promise<{ ok: boolean; salida: string; ms: number }> {
+  const t = Date.now();
   return new Promise((resolve) => {
-    exec(orden, { cwd: carpeta, timeout: 300_000, maxBuffer: 50 * 1024 * 1024 }, (err, stdout, stderr) =>
+    exec(orden, { cwd: carpeta, timeout: TOPE_MS, maxBuffer: 50 * 1024 * 1024 }, (err, stdout, stderr) =>
       // sin los colores de la consola (\x1b[31m…): si no, ensucian el informe y los avisos
       resolve({ ok: !err, salida: (stdout + stderr).replace(/\x1b\[[0-9;]*m/g, ""), ms: Date.now() - t }),
     );
@@ -130,6 +139,9 @@ export function subcarpetaDe(carpeta: string): string {
 /** Una dirección del HTML con sus signos de verdad: «Pan_&amp;_vino.pdf» es «Pan_&_vino.pdf». */
 const sinCodigos = (u: string) => u.replace(/&quot;|&#34;/g, '"').replace(/&#39;|&#x27;|&apos;/gi, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#38;|&amp;/g, "&");
 
+/** Direcciones que atiende el alojamiento (fotos a medida de Netlify, Vercel o Cloudflare): solo existen al publicar. */
+const LO_PONE_EL_ALOJAMIENTO = /^\/?(?:\.netlify|_vercel|cdn-cgi)\//;
+
 export function recursosRotos(carpeta: string, paginas: string[]): Problema[] {
   const problemas: Problema[] = [];
   const sub = subcarpetaDe(carpeta);
@@ -148,6 +160,7 @@ export function recursosRotos(carpeta: string, paginas: string[]): Problema[] {
       // «/img/x.jpg» va desde la raíz de la web; «img/x.jpg» o «../x.jpg», desde la carpeta de la página
       const desdeLaRaiz = sub && sinQuery.startsWith(`/${sub}/`) ? sinQuery.slice(sub.length + 2) : sub ? sinQuery : sinQuery.slice(1); // con subcarpeta, «/foto.jpg» se sale de la web
       const limpia = sinQuery.startsWith("/") ? desdeLaRaiz : posix.normalize(posix.join(posix.dirname(pagina), sinQuery));
+      if (LO_PONE_EL_ALOJAMIENTO.test(limpia)) continue;
       if (!limpia || !/\.(jpe?g|png|webp|avif|gif|svg|css|js|woff2?|pdf|mp4)$/i.test(limpia)) continue;
       if (limpia.startsWith("/") || !existsSync(join(carpeta, limpia)))
         problemas.push({ tipo: "recurso-roto", firma: `recurso-roto: ${tipoDePagina(pagina)} enlaza un archivo que no existe`, detalle: `${pagina} → ${limpia}` });
@@ -256,6 +269,10 @@ export async function mirarEnNavegador(browser: Browser, url: string, paginas: s
     const mirarUna = async (i: number) => {
       const pagina = paginas[i], problemas = porPagina[i];
       const page = await ctx.newPage();
+      // Si un programa de fuera no carga (la red falla un momento), la página se queja de que le falta («hljs is
+      // not defined»). Eso no lo ha hecho el cliente: esos errores se quitan al final (blogfolio_v2, 24-12)
+      let faltaAlgoDeFuera = false;
+      page.on("requestfailed", (r) => { if (r.resourceType() === "script" && !r.url().startsWith(url)) faltaAlgoDeFuera = true; });
       page.on("pageerror", (e) => problemas.push({ tipo: "error-js", // sin «http://127.0.0.1:43403»: el puerto cambia en cada prueba y el mismo error parecería otro
         firma: `error-js: ${tipoDePagina(pagina)}: ${e.message.split("\n")[0].replaceAll(url, "").slice(0, 90)}`, detalle: e.message.slice(0, 300) }));
       // lo que la página pide al abrirse (fotos o datos que pone el JavaScript, como en Tierra Llana) y no existe:
@@ -264,7 +281,7 @@ export async function mirarEnNavegador(browser: Browser, url: string, paginas: s
         const tipo = res.request().resourceType();
         if (res.status() === 404 && res.url().startsWith(url) && ["image", "media", "script", "stylesheet", "font", "fetch", "xhr"].includes(tipo)) {
           const ruta = legible(res.url().slice(url.length + 1).split("?")[0]);
-          problemas.push({ tipo: "recurso-roto", firma: `recurso-roto: ${tipoDePagina(pagina)} enlaza un archivo que no existe`, detalle: `${pagina} → ${ruta}` });
+          if (!LO_PONE_EL_ALOJAMIENTO.test(ruta)) problemas.push({ tipo: "recurso-roto", firma: `recurso-roto: ${tipoDePagina(pagina)} enlaza un archivo que no existe`, detalle: `${pagina} → ${ruta}` });
         }
       });
       page.on("dialog", async (d) => {
@@ -288,6 +305,7 @@ export async function mirarEnNavegador(browser: Browser, url: string, paginas: s
         problemas.push({ tipo: "no-carga", firma: `no-carga: ${tipoDePagina(pagina)}`, detalle: String(e.message).slice(0, 200) });
       }
       await page.close();
+      if (faltaAlgoDeFuera) porPagina[i] = problemas.filter((p) => p.tipo !== "error-js" || !/is not defined/.test(p.detalle));
     };
     await Promise.all(Array.from({ length: Math.min(A_LA_VEZ, paginas.length) }, async () => {
       while (siguiente < paginas.length) await mirarUna(siguiente++);
