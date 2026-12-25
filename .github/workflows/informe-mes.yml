@@ -35,7 +35,7 @@ jobs:
       HAY_CORREO: ${{ secrets.CORREO_USUARIO != '' }}
     steps:
       - name: La web (para .guardian.json y la herramienta)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: web
 
@@ -49,12 +49,12 @@ jobs:
 
       - name: Herramienta (desde el repositorio tfm)
         if: steps.copia.outputs.hay == 'no'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: MarcosMT2004/tfm
           path: tfm
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -76,7 +76,7 @@ jobs:
         if: always()
         run: test -f informe.md && cat informe.md >> "$GITHUB_STEP_SUMMARY" || true
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: informe
           path: |
