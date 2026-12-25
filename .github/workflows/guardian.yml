@@ -86,7 +86,7 @@ jobs:
       cuantos: ${{ steps.mirar.outputs.cuantos }}
       base: ${{ steps.mirar.outputs.base }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
@@ -118,7 +118,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5 # límite: si algo se cuelga, no gasta los minutos del mes
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Pasar main a contenido
@@ -151,7 +151,7 @@ jobs:
       BASE: ${{ needs.directos.outputs.base }} # con qué se compara lo guardado en «main»: lo publicado antes del cambio
     steps:
       - name: Versión nueva (rama contenido)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: despues
           fetch-depth: 0
@@ -177,17 +177,17 @@ jobs:
 
       - name: Herramienta (desde el repositorio tfm)
         if: steps.copia.outputs.hay == 'no'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: MarcosMT2004/tfm
           path: tfm
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -253,7 +253,7 @@ jobs:
       # La app del Guardián (npm run app) lee este artefacto para el historial: qué cambió y por qué se frenó.
       - name: Guardar el aviso para el historial
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: guardian
           path: |
@@ -353,7 +353,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
       - name: Versión revisada
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: despues
           fetch-depth: 0
@@ -364,7 +364,7 @@ jobs:
       # Lo ha escrito el trabajo que ejecuta los programas de la web, y aquí están la clave del correo y el permiso de
       # escribir: se abre en una carpeta aparte y solo se cogen, por su nombre, los archivos que hacen falta.
       - name: Traer lo que dejó la revisión
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: guardian
           path: ${{ runner.temp }}/revision
