@@ -1,0 +1,23 @@
+{
+  "titulo": "Prueba Guardián",
+  "lema": "Pan de leña desde 1950, ahora también los domingos",
+  "presentacion": "Somos una panadería de barrio. Horneamos cada mañana con masa madre y harina de la comarca.",
+  "foto": "/img/subidas/portada.jpg",
+  "foto_alt": "Foto de portada",
+  "servicios": [
+    {
+      "nombre": "Pan de leña",
+      "descripcion": "Hogazas y barras, recién hechas a las ocho."
+    },
+    {
+      "nombre": "Bollería",
+      "descripcion": "Cruasanes, magdalenas y cocas de temporada."
+    },
+    {
+      "nombre": "Encargos",
+      "descripcion": "Tartas y pan para celebraciones, con dos días de antelación."
+    }
+  ],
+  "contacto": "Escríbenos y te contestamos en el día.",
+  "enlace_contacto": "https://example.com/contacto"
+}
