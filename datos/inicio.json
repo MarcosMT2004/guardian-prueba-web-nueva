@@ -1,6 +1,6 @@
 {
   "titulo": "Prueba Guardián",
-  "lema": "Pan de leña desde 1950, ahora también los domingos",
+  "lema": "Pan de leña desde 1950, también el día de Reyes",
   "presentacion": "Cuenta en dos o tres frases quién eres, qué ofreces y a quién va dirigido. Este texto se cambia desde el panel.",
   "foto": "/img/subidas/portada.jpg",
   "foto_alt": "Foto de portada",
@@ -18,6 +18,6 @@
       "descripcion": "Una frase que lo explique."
     }
   ],
-  "contacto": "Cerramos el 31 de noviembre. Escríbenos y te contestamos en el día.",
+  "contacto": "Escríbenos y te contestamos en el día.",
   "enlace_contacto": "https://example.com/contacto"
 }
