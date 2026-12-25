@@ -1,8 +1,8 @@
 {
   "titulo": "Prueba Guardián",
-  "lema": "Pan de leña desde 1950, ahora también los domingos",
+  "lema": "Pan de leña desde 1950, también los domingos",
   "presentacion": "Somos una panadería de barrio. Horneamos cada mañana con masa madre y harina de la comarca.",
-  "foto": "/img/subidas/no-existe.jpg",
+  "foto": "/img/subidas/portada.jpg",
   "foto_alt": "Foto de portada",
   "servicios": [
     {
