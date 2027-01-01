@@ -45,7 +45,7 @@ jobs:
     timeout-minutes: 25 # límite: si algo se cuelga, no gasta los minutos del mes
     steps:
       - name: Tu código (rama codigo o la de la pull request)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: despues
           fetch-depth: 0
@@ -64,17 +64,17 @@ jobs:
 
       - name: Herramienta (desde el repositorio tfm)
         if: steps.copia.outputs.hay == 'no'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: MarcosMT2004/tfm
           path: tfm
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -118,7 +118,7 @@ jobs:
       # La app del Guardián lo enseña en el historial de la web, como «Tuyo».
       - name: Guardar el aviso
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mi-cambio
           path: salida/
@@ -143,7 +143,7 @@ jobs:
       actions: write # para lanzar el flujo que publica la web
     steps:
       - name: Tu código, ya revisado
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: despues
           fetch-depth: 0
